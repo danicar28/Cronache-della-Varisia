@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="48%" r="60%">
+      <stop offset="0%" stop-color="#3c181d" />
+      <stop offset="55%" stop-color="#1b1513" />
+      <stop offset="100%" stop-color="#12100e" />
+    </radialGradient>
+    <linearGradient id="goldBright" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#faeaad" />
+      <stop offset="48%" stop-color="#d4af37" />
+      <stop offset="100%" stop-color="#967119" />
+    </linearGradient>
+    <linearGradient id="goldTop" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fff1bd" />
+      <stop offset="100%" stop-color="#d4af37" />
+    </linearGradient>
+    <linearGradient id="goldMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#d8b441" />
+      <stop offset="100%" stop-color="#8c6715" />
+    </linearGradient>
+    <linearGradient id="goldDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8b6819" />
+      <stop offset="100%" stop-color="#4e390b" />
+    </linearGradient>
+    <linearGradient id="crimsonCore" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7a252d" />
+      <stop offset="100%" stop-color="#381115" />
+    </linearGradient>
+    <linearGradient id="bookPage" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2a221b" />
+      <stop offset="50%" stop-color="#1d1814" />
+      <stop offset="100%" stop-color="#2a221b" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed solid/gradient background for maskable safe-zone compliance -->
+  <rect x="0" y="0" width="512" height="512" fill="url(#bgGlow)" />
+
+  <!-- Centered artwork scaled inside 72% safe zone (14% padding on all sides) -->
+  <g transform="translate(72, 72) scale(0.72)">
+    <circle cx="256" cy="242" r="176" fill="none" stroke="#d4af37" stroke-width="2.5" stroke-opacity="0.25" />
+    <circle cx="256" cy="242" r="154" fill="none" stroke="#d4af37" stroke-width="2" stroke-opacity="0.18" stroke-dasharray="8 10" />
+
+    <path d="M98 352 C148 332 206 336 256 364 C306 336 364 332 414 352 L428 408 C368 386 308 390 256 420 C204 390 144 386 84 408 Z" fill="url(#bookPage)" stroke="url(#goldBright)" stroke-width="5" stroke-linejoin="round" />
+    <path d="M256 364 L256 420" stroke="url(#goldBright)" stroke-width="4" />
+
+    <polygon points="256,82 390,160 390,316 256,394 122,316 122,160" fill="#181310" stroke="url(#goldBright)" stroke-width="6" stroke-linejoin="round" />
+
+    <polygon points="256,82 122,160 186,184" fill="url(#goldTop)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+    <polygon points="256,82 390,160 326,184" fill="url(#goldMid)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+    <polygon points="256,82 186,184 326,184" fill="url(#goldTop)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+
+    <polygon points="122,160 122,316 186,184" fill="url(#goldMid)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+    <polygon points="390,160 390,316 326,184" fill="url(#goldDark)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+
+    <polygon points="122,316 186,184 196,294" fill="url(#goldDark)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+    <polygon points="390,316 326,184 316,294" fill="url(#goldDark)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+
+    <polygon points="122,316 196,294 256,394" fill="url(#goldDark)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+    <polygon points="390,316 316,294 256,394" fill="#3b2b08" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+    <polygon points="196,294 316,294 256,394" fill="url(#goldMid)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+
+    <polygon points="186,184 196,294 256,226" fill="url(#goldMid)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+    <polygon points="326,184 316,294 256,226" fill="url(#goldDark)" stroke="#231a0d" stroke-width="2.5" stroke-linejoin="round" />
+
+    <polygon points="186,184 326,184 256,298" fill="url(#crimsonCore)" stroke="url(#goldBright)" stroke-width="4" stroke-linejoin="round" />
+
+    <path d="M256,202 L266,226 L290,236 L266,246 L256,270 L246,246 L222,236 L246,226 Z" fill="url(#goldTop)" />
+    <circle cx="256" cy="236" r="6" fill="#381115" />
+
+    <polygon points="256,50 264,62 256,74 248,62" fill="url(#goldTop)" />
+  </g>
+</svg>

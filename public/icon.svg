@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#451a20" />
+      <stop offset="55%" stop-color="#1b1513" />
+      <stop offset="100%" stop-color="#12100e" />
+    </radialGradient>
+    <linearGradient id="goldBright" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#faeaad" />
+      <stop offset="48%" stop-color="#d4af37" />
+      <stop offset="100%" stop-color="#967119" />
+    </linearGradient>
+    <linearGradient id="goldTop" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fff1bd" />
+      <stop offset="100%" stop-color="#d4af37" />
+    </linearGradient>
+    <linearGradient id="goldMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#d8b441" />
+      <stop offset="100%" stop-color="#8c6715" />
+    </linearGradient>
+    <linearGradient id="goldDark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8b6819" />
+      <stop offset="100%" stop-color="#4e390b" />
+    </linearGradient>
+    <linearGradient id="crimsonCore" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7a252d" />
+      <stop offset="100%" stop-color="#381115" />
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="512" height="512" rx="108" fill="url(#bgGlow)" />
+  <rect x="14" y="14" width="484" height="484" rx="96" fill="none" stroke="url(#goldBright)" stroke-width="4" stroke-opacity="0.45" />
+
+  <circle cx="256" cy="236" r="177" fill="none" stroke="#d4af37" stroke-width="2" stroke-opacity="0.3" />
+  <circle cx="256" cy="236" r="155" fill="none" stroke="#a68224" stroke-width="1.5" stroke-opacity="0.22" />
+
+  <!-- Open Grimoire -->
+  <polygon points="92,352 256,364 420,352 436,412 256,432 76,412" fill="#211a16" stroke="url(#goldBright)" stroke-width="5" stroke-linejoin="round" />
+  <line x1="256" y1="364" x2="256" y2="432" stroke="#d4af37" stroke-width="3.5" />
+
+  <!-- Seamless D20 -->
+  <polygon points="256,76 392,155 392,313 256,392 120,313 120,155" fill="#191411" stroke="url(#goldBright)" stroke-width="6" stroke-linejoin="round" />
+  <polygon points="256,76 120,155 180,182" fill="url(#goldTop)" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="256,76 392,155 332,182" fill="url(#goldMid)" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="256,76 180,182 332,182" fill="url(#goldTop)" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="120,155 120,313 180,182" fill="url(#goldMid)" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="392,155 392,313 332,182" fill="url(#goldDark)" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="120,313 180,182 256,299" fill="url(#goldDark)" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="392,313 332,182 256,299" fill="#5e440c" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="120,313 256,299 256,392" fill="url(#goldDark)" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+  <polygon points="392,313 256,299 256,392" fill="#433007" stroke="#22180b" stroke-width="2.5" stroke-linejoin="round" />
+
+  <polygon points="180,182 332,182 256,299" fill="url(#crimsonCore)" stroke="url(#goldBright)" stroke-width="4" stroke-linejoin="round" />
+  <path d="M256,197 L266,221 L290,231 L266,241 L256,265 L246,241 L222,231 L246,221 Z" fill="#fff0b3" />
+  <circle cx="256" cy="231" r="6" fill="#4a1318" />
+
+  <polygon points="256,42 265,55 256,68 247,55" fill="#fce99f" />
+</svg>

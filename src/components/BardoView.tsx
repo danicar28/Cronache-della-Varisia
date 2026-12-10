@@ -1,21 +1,21 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 import {
   BookOpen,
   FolderSync,
   Loader2,
+  Pause,
   PenLine,
+  Play,
   RefreshCw,
   RotateCcw,
   Send,
-  Square,
+  Users,
   Volume2,
   Wand2,
 } from 'lucide-react';
-import type { Campaign, ChatMessage } from '../types';
+import type { BardVoice, Campaign, ChatMessage } from '../types';
 import { parseSessions } from '../utils/campaignUtils';
 import { FormattedMessage } from './FormattedMessage';
-
-type BardVoice = 'Charon' | 'Fenrir' | 'Puck';
 
 const VOICE_OPTIONS: Array<{ id: BardVoice; label: string }> = [
   { id: 'Charon', label: 'Voce: Profonda (Charon)' },
@@ -28,6 +28,8 @@ interface BardoViewProps {
   entriesCount: number;
   imagesCount: number;
   messages: ChatMessage[];
+  draftInput: string;
+  onDraftInputChange: (val: string) => void;
   onSendMessage: (question: string) => Promise<void>;
   onClearChat: () => void;
   onExtractWiki: () => Promise<void>;
@@ -35,11 +37,26 @@ interface BardoViewProps {
   isExtracting: boolean;
   extractProgress: { current: number; total: number; added: number } | null;
   onOpenImport: () => void;
+  onOpenCampaignModal: () => void;
   onSyncDrive: () => Promise<void>;
   isSyncingDrive: boolean;
   onOpenEditDiary: () => void;
   onLoadDemo: () => Promise<void>;
-  onSpeechError?: (message: string) => void;
+  selectedVoice: BardVoice;
+  onChangeVoice: (voice: BardVoice) => void;
+  loadingAudioId: string | null;
+  playingAudioId: string | null;
+  activeAudioChunk: { msgId: string; index: number; total: number } | null;
+  audioResume: {
+    msgId: string;
+    chunkIndex: number;
+    totalChunks: number;
+    currentTime: number;
+    interrupted?: boolean;
+  } | null;
+  onToggleSpeak: (msg: ChatMessage) => void;
+  onRestartSpeak: (msg: ChatMessage) => void;
+  onStopAudio: () => void;
 }
 
 const QUICK_PROMPTS = [
@@ -63,6 +80,8 @@ export const BardoView: React.FC<BardoViewProps> = ({
   entriesCount,
   imagesCount,
   messages,
+  draftInput,
+  onDraftInputChange,
   onSendMessage,
   onClearChat,
   onExtractWiki,
@@ -70,120 +89,29 @@ export const BardoView: React.FC<BardoViewProps> = ({
   isExtracting,
   extractProgress,
   onOpenImport,
+  onOpenCampaignModal,
   onSyncDrive,
   isSyncingDrive,
   onOpenEditDiary,
   onLoadDemo,
-  onSpeechError,
+  selectedVoice,
+  onChangeVoice,
+  loadingAudioId,
+  playingAudioId,
+  activeAudioChunk,
+  audioResume,
+  onToggleSpeak,
+  onRestartSpeak,
+  onStopAudio,
 }) => {
-  const [input, setInput] = useState('');
-  const [selectedVoice, setSelectedVoice] = useState<BardVoice>('Charon');
-  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
-  const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioCacheRef = useRef<Map<string, string>>(new Map());
 
-  const stopAudio = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-      audioRef.current = null;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
     }
-    setPlayingAudioId(null);
-  };
-
-  useEffect(() => {
-    const cache = audioCacheRef.current;
-    return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
-      }
-      for (const url of cache.values()) {
-        URL.revokeObjectURL(url);
-      }
-      cache.clear();
-    };
-  }, []);
-
-  const handleToggleSpeak = async (msg: ChatMessage) => {
-    if (playingAudioId === msg.id) {
-      stopAudio();
-      return;
-    }
-    if (loadingAudioId) return;
-
-    stopAudio();
-
-    const cacheKey = `${msg.id}:${selectedVoice}`;
-    let audioUrl = audioCacheRef.current.get(cacheKey);
-
-    if (!audioUrl) {
-      setLoadingAudioId(msg.id);
-      try {
-        const res = await fetch('/api/bardo/speak', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: msg.content,
-            voiceName: selectedVoice,
-          }),
-        });
-        const raw = await res.text();
-        let data: { audioBase64?: string; mimeType?: string; error?: string } = {};
-        try {
-          data = JSON.parse(raw) as typeof data;
-        } catch {
-          throw new Error(`Risposta audio non valida (HTTP ${res.status}).`);
-        }
-
-        if (!res.ok || !data.audioBase64) {
-          throw new Error(data.error || 'Impossibile generare la voce del Bardo.');
-        }
-
-        const binaryStr = atob(data.audioBase64);
-        const bytes = new Uint8Array(binaryStr.length);
-        for (let i = 0; i < binaryStr.length; i++) {
-          bytes[i] = binaryStr.charCodeAt(i);
-        }
-        const blob = new Blob([bytes], { type: data.mimeType || 'audio/wav' });
-        audioUrl = URL.createObjectURL(blob);
-        audioCacheRef.current.set(cacheKey, audioUrl);
-      } catch (err) {
-        onSpeechError?.(
-          err instanceof Error ? err.message : 'Errore durante la sintesi vocale.'
-        );
-        setLoadingAudioId(null);
-        return;
-      } finally {
-        setLoadingAudioId(null);
-      }
-    }
-
-    const audio = new Audio(audioUrl);
-    audioRef.current = audio;
-    setPlayingAudioId(msg.id);
-    audio.onended = () => {
-      if (audioRef.current === audio) {
-        audioRef.current = null;
-        setPlayingAudioId(null);
-      }
-    };
-    audio.onerror = () => {
-      if (audioRef.current === audio) {
-        audioRef.current = null;
-        setPlayingAudioId(null);
-      }
-      onSpeechError?.('Impossibile riprodurre il file audio nel browser.');
-    };
-    try {
-      await audio.play();
-    } catch {
-      stopAudio();
-      onSpeechError?.('Riproduzione bloccata dal browser. Riprova a cliccare Ascolta.');
-    }
-  };
+  }, [messages.length, isAsking]);
 
   const wordCount = campaign.diaryText.trim()
     ? campaign.diaryText.trim().split(/\s+/).length
@@ -192,9 +120,9 @@ export const BardoView: React.FC<BardoViewProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const q = input.trim();
+    const q = draftInput.trim();
     if (!q || isAsking) return;
-    setInput('');
+    onDraftInputChange('');
     await onSendMessage(q);
     requestAnimationFrame(() => {
       scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
@@ -225,8 +153,8 @@ export const BardoView: React.FC<BardoViewProps> = ({
               aria-label="Seleziona voce del Bardo"
               value={selectedVoice}
               onChange={(e) => {
-                stopAudio();
-                setSelectedVoice(e.target.value as BardVoice);
+                onStopAudio();
+                onChangeVoice(e.target.value as BardVoice);
               }}
               className="bg-[#12100e] border border-[#342e27] rounded-md px-2.5 py-1 text-xs text-[#d6cec2] focus:outline-none focus:border-[#d4af37] cursor-pointer"
             >
@@ -239,7 +167,7 @@ export const BardoView: React.FC<BardoViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                stopAudio();
+                onStopAudio();
                 onClearChat();
               }}
               className="text-xs text-[#a59b8e] hover:text-[#ede8e0] flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
@@ -251,16 +179,48 @@ export const BardoView: React.FC<BardoViewProps> = ({
         </div>
 
         <div ref={scrollRef} className="flex-1 p-5 overflow-y-auto space-y-4">
+          {!campaign.diaryText.trim() && (
+            <div className="bg-[#241f18] border border-[#d4af37]/35 rounded-lg p-4 space-y-3">
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-[#d4af37]">
+                  Nessun diario presente in «{campaign.name}»
+                </p>
+                <p className="text-xs text-[#cfc5b7] leading-relaxed">
+                  Se sei un giocatore invitato dal tuo Game Master, probabilmente sei dentro una
+                  nuova campagna vuota: entra nella campagna condivisa inserendo il codice invito,
+                  oppure collega il diario se sei il GM.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenCampaignModal}
+                  className="px-3 py-1.5 rounded-md bg-[#d4af37] hover:bg-[#e1be4d] text-[#12100e] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Unisciti con codice invito</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenImport}
+                  className="px-3 py-1.5 rounded-md bg-[#191613] hover:bg-[#2b251f] border border-[#3a332b] text-xs font-medium text-[#ede8e0] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FolderSync className="w-3.5 h-3.5 text-[#d4af37]" />
+                  <span>Collega Drive / Diario</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {messages.length === 0 ? (
             <div className="bg-[#231f1b] border border-[#342e27] rounded-lg p-5 space-y-2 max-w-2xl">
               <p className="text-sm font-semibold text-[#d4af37]">
                 Salute, avventuriero!
               </p>
               <p className="text-sm text-[#cbc2b6] leading-relaxed">
-                Collega il tuo documento su Google Drive o incolla gli appunti con{' '}
-                <strong className="text-[#ede8e0]">Collega Drive / Diario</strong>. Una volta
-                caricato il riassunto della campagna, posso rispondere a domande su PNG, luoghi,
-                oggetti dimenticati e generare la Wiki automaticamente.
+                {campaign.diaryText.trim()
+                  ? 'Il diario della campagna è carico e pronto: fai una domanda o usa i pulsanti rapidi qui sotto per interrogare il Bardo.'
+                  : 'Collega il tuo documento su Google Drive, incolla gli appunti oppure unisciti alla campagna di un compagno tramite codice invito.'}
               </p>
             </div>
           ) : (
@@ -268,6 +228,23 @@ export const BardoView: React.FC<BardoViewProps> = ({
               const isAssistant = msg.role === 'assistant';
               const isLoading = loadingAudioId === msg.id;
               const isPlaying = playingAudioId === msg.id;
+              const isResumable =
+                !isPlaying &&
+                !isLoading &&
+                audioResume?.msgId === msg.id &&
+                (audioResume.chunkIndex > 0 ||
+                  audioResume.currentTime > 1 ||
+                  Boolean(audioResume.interrupted));
+              const playingLabel =
+                activeAudioChunk &&
+                activeAudioChunk.msgId === msg.id &&
+                activeAudioChunk.total > 1
+                  ? `Pausa (${activeAudioChunk.index + 1}/${activeAudioChunk.total})`
+                  : 'Metti in pausa';
+              const resumeLabel =
+                audioResume && audioResume.totalChunks > 1
+                  ? `Riprendi (${audioResume.chunkIndex + 1}/${audioResume.totalChunks})`
+                  : 'Riprendi lettura';
               return (
                 <div
                   key={msg.id}
@@ -282,14 +259,28 @@ export const BardoView: React.FC<BardoViewProps> = ({
                   >
                     <FormattedMessage content={msg.content} />
                     {isAssistant && (
-                      <div className="pt-2 border-t border-[#2f2923] flex items-center justify-end">
+                      <div className="pt-2 border-t border-[#2f2923] flex flex-wrap items-center justify-end gap-2">
+                        {isResumable && (
+                          <button
+                            type="button"
+                            disabled={Boolean(loadingAudioId)}
+                            onClick={() => onRestartSpeak(msg)}
+                            title="Ricomincia la lettura dall'inizio"
+                            className="px-2.5 py-1 rounded-md border border-[#342e27] bg-[#191613] hover:bg-[#2a241e] text-xs font-medium text-[#a59b8e] hover:text-[#f3eee4] inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Dall&apos;inizio</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={Boolean(loadingAudioId) && !isLoading}
-                          onClick={() => handleToggleSpeak(msg)}
+                          onClick={() => onToggleSpeak(msg)}
                           className={`px-2.5 py-1 rounded-md border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
                             isPlaying
                               ? 'bg-[#5e0b15] border-[#d4af37]/40 text-[#f3d67d]'
+                              : isResumable
+                              ? 'bg-[#2a2319] hover:bg-[#352c20] border-[#d4af37]/50 text-[#f3d67d]'
                               : 'bg-[#191613] hover:bg-[#2a241e] border-[#342e27] text-[#cfc5b7] hover:text-[#f3eee4]'
                           }`}
                         >
@@ -300,8 +291,13 @@ export const BardoView: React.FC<BardoViewProps> = ({
                             </>
                           ) : isPlaying ? (
                             <>
-                              <Square className="w-3 h-3 fill-current" />
-                              <span>Ferma voce</span>
+                              <Pause className="w-3 h-3 fill-current" />
+                              <span>{playingLabel}</span>
+                            </>
+                          ) : isResumable ? (
+                            <>
+                              <Play className="w-3 h-3 fill-current text-[#d4af37]" />
+                              <span>{resumeLabel}</span>
                             </>
                           ) : (
                             <>
@@ -346,14 +342,14 @@ export const BardoView: React.FC<BardoViewProps> = ({
         <form onSubmit={handleSubmit} className="p-3.5 border-t border-[#2b251f] flex gap-2.5">
           <input
             type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
+            value={draftInput}
+            onChange={(e) => onDraftInputChange(e.target.value)}
             placeholder="Chiedi qualcosa sulla campagna (es. Chi ci ha dato la chiave d'argento?)..."
             className="flex-1 bg-[#12100e] border border-[#342e27] rounded-lg px-3.5 py-2.5 text-sm text-[#ede8e0] placeholder-[#736a5e] focus:outline-none focus:border-[#d4af37]"
           />
           <button
             type="submit"
-            disabled={isAsking || !input.trim()}
+            disabled={isAsking || !draftInput.trim()}
             className="px-4 py-2.5 bg-[#d4af37] hover:bg-[#e1be4d] text-[#12100e] font-semibold text-sm rounded-lg transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <span>Chiedi</span>
@@ -380,8 +376,11 @@ export const BardoView: React.FC<BardoViewProps> = ({
                   {campaign.driveFileName || 'Documento collegato'}
                 </p>
                 <p className="text-xs text-[#9c9285] font-mono tabular-nums">
-                  {campaign.driveSyncedAt
-                    ? `Sincronizzato: ${campaign.driveSyncedAt.toDate().toLocaleString('it-IT')}`
+                  {campaign.driveSyncedAt &&
+                  typeof (campaign.driveSyncedAt as { toDate?: () => Date }).toDate === 'function'
+                    ? `Sincronizzato: ${(campaign.driveSyncedAt as { toDate: () => Date })
+                        .toDate()
+                        .toLocaleString('it-IT')}`
                     : 'Documento pronto per la sincronizzazione'}
                 </p>
               </div>

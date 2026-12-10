@@ -9,9 +9,12 @@ export type NavTab =
   | 'loot'
   | 'timeline'
   | 'party'
-  | 'gallery';
+  | 'gallery'
+  | 'maps';
 
 export type WikiCategory = 'npcs' | 'locations' | 'quests' | 'loot' | 'timeline' | 'party';
+
+export type BardVoice = 'Charon' | 'Fenrir' | 'Puck';
 
 export const FIELD_LIMITS = {
   campaignNameMax: 120,
@@ -88,6 +91,31 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+}
+
+export interface CampaignBackupFile {
+  format: 'cronache-golarion-backup-v1';
+  exportedAt: string;
+  campaign: {
+    name: string;
+    system: string;
+    diaryText: string;
+    driveFileId?: string | null;
+    driveFileName?: string | null;
+  };
+  entries: Array<{
+    category: WikiCategory;
+    name: string;
+    role: string;
+    status: string;
+    desc: string;
+    order?: number | null;
+    image?: string | null;
+  }>;
+  gallery: Array<{
+    title: string;
+    dataUrl: string;
+  }>;
 }
 
 export interface DriveFileItem {

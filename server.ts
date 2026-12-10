@@ -13,13 +13,14 @@ const PORT = Number(process.env.PORT) || 3000;
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
-function createGeminiClient() {
+function createGeminiClient(apiVersion?: string) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('Chiave Gemini API non configurata sul server. Controlla il pannello Settings > Secrets.');
   }
   return new GoogleGenAI({
     apiKey,
+    ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -74,6 +75,9 @@ function isTransientGeminiError(err: unknown): boolean {
     msg.includes('resource_exhausted') ||
     msg.includes('429') ||
     msg.includes('temporarily') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('scaduto') ||
     msg.includes('etimedout') ||
     msg.includes('econnreset') ||
     msg.includes('fetch failed')
@@ -101,7 +105,7 @@ function formatGeminiError(err: unknown): { httpStatus: number; message: string 
     return {
       httpStatus: 429,
       message:
-        'Limite temporaneo di richieste AI raggiunto per un documento così grande. Attendi qualche secondo e riprova.',
+        'Limite temporaneo di richieste al minuto (rate limit) raggiunto. Attendi 15-30 secondi e riprova.',
     };
   }
   if (
@@ -126,6 +130,55 @@ function formatGeminiError(err: unknown): { httpStatus: number; message: string 
   };
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timeout chiamata AI (${Math.round(timeoutMs / 1000)}s)`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function withKeepAliveJson<T>(
+  res: express.Response,
+  work: () => Promise<T>
+): Promise<void> {
+  res.status(200);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(' \n');
+    }
+  }, 4000);
+
+  try {
+    const payload = await work();
+    clearInterval(heartbeat);
+    if (!res.writableEnded) {
+      res.end(JSON.stringify(payload));
+    }
+  } catch (err: unknown) {
+    clearInterval(heartbeat);
+    const formatted = formatGeminiError(err);
+    if (!res.writableEnded) {
+      res.end(JSON.stringify({ error: formatted.message, httpStatus: formatted.httpStatus }));
+    }
+  }
+}
+
 async function generateWithResilience(
   ai: GoogleGenAI,
   params: {
@@ -134,11 +187,27 @@ async function generateWithResilience(
     thinkingLevel?: ThinkingLevel;
     responseMimeType?: string;
     responseSchema?: unknown;
+    primaryTimeoutMs?: number;
   }
 ) {
-  const attemptsPlan: Array<{ model: string; retries: number; useThinking: boolean }> = [
-    { model: PRIMARY_MODEL, retries: 3, useThinking: true },
-    { model: FALLBACK_MODEL, retries: 2, useThinking: false },
+  const attemptsPlan: Array<{
+    model: string;
+    retries: number;
+    useThinking: boolean;
+    timeoutMs: number;
+  }> = [
+    {
+      model: PRIMARY_MODEL,
+      retries: 1,
+      useThinking: true,
+      timeoutMs: params.primaryTimeoutMs ?? 20000,
+    },
+    {
+      model: FALLBACK_MODEL,
+      retries: 2,
+      useThinking: false,
+      timeoutMs: 32000,
+    },
   ];
 
   let lastError: unknown;
@@ -159,21 +228,20 @@ async function generateWithResilience(
           config.responseSchema = params.responseSchema;
         }
 
-        return await ai.models.generateContent({
-          model: plan.model,
-          contents: params.contents,
-          config,
-        });
+        return await withTimeout(
+          ai.models.generateContent({
+            model: plan.model,
+            contents: params.contents,
+            config,
+          }),
+          plan.timeoutMs
+        );
       } catch (err) {
         lastError = err;
         if (!isTransientGeminiError(err)) {
           throw err;
         }
-        const isLastTryForModel = attempt === plan.retries - 1;
-        const backoffMs = isLastTryForModel
-          ? 700
-          : 1200 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
-        await sleep(backoffMs);
+        await sleep(450 * (attempt + 1));
       }
     }
   }
@@ -316,33 +384,35 @@ const extractionSchema = {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
+  const rejectedTtsStrategies = new Set<string>();
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
   app.post('/api/bardo/chat', async (req, res) => {
-    try {
-      const { question, diaryText, history, campaignName } = req.body as {
-        question?: string;
-        diaryText?: string;
-        history?: Array<{ role: string; content: string }>;
-        campaignName?: string;
-      };
+    const { question, diaryText, history, campaignName } = req.body as {
+      question?: string;
+      diaryText?: string;
+      history?: Array<{ role: string; content: string }>;
+      campaignName?: string;
+    };
 
-      if (!question || !question.trim()) {
-        res.status(400).json({ error: 'Inserisci una domanda per il Bardo.' });
-        return;
-      }
+    if (!question || !question.trim()) {
+      res.status(400).json({ error: 'Inserisci una domanda per il Bardo.' });
+      return;
+    }
 
+    await withKeepAliveJson(res, async () => {
       const ai = createGeminiClient();
       const trimmedDiary = (diaryText || '').slice(0, 750000);
-      const historyBlock = Array.isArray(history) && history.length > 0
-        ? history
-            .slice(-6)
-            .map((m) => `${m.role === 'user' ? 'Giocatore' : 'Bardo'}: ${m.content}`)
-            .join('\n')
-        : '';
+      const historyBlock =
+        Array.isArray(history) && history.length > 0
+          ? history
+              .slice(-6)
+              .map((m) => `${m.role === 'user' ? 'Giocatore' : 'Bardo'}: ${m.content}`)
+              .join('\n')
+          : '';
 
       const prompt = [
         `Campagna: ${campaignName || 'Pathfinder 2E'}`,
@@ -358,14 +428,12 @@ async function startServer() {
         contents: prompt,
         systemInstruction:
           'Sei il Bardo archivista di un gruppo di Pathfinder 2E. Rispondi sempre in italiano chiaro, ben strutturato e fedele ai fatti scritti nel diario della campagna. Se un dettaglio non compare nel diario, dichiaralo onestamente invece di inventarlo. Usa formattazione Markdown pulita (**grassetto** per nomi di PNG, luoghi e oggetti chiave, *corsivo* per titoli o citazioni, __sottolineato__ per avvisi o dettagli critici, ed elenchi puntati leggibili).',
-        thinkingLevel: trimmedDiary.length > 150000 ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+        thinkingLevel: ThinkingLevel.LOW,
+        primaryTimeoutMs: 25000,
       });
 
-      res.json({ answer: response.text || 'Non ho trovato appunti pertinenti nelle pergamene.' });
-    } catch (err: unknown) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.httpStatus).json({ error: formatted.message });
-    }
+      return { answer: response.text || 'Non ho trovato appunti pertinenti nelle pergamene.' };
+    });
   });
 
   app.post('/api/bardo/speak', async (req, res) => {
@@ -397,55 +465,72 @@ async function startServer() {
         .replace(/\n/g, ', ')
         .replace(/\s{2,}/g, ' ')
         .trim()
-        .slice(0, 7500);
+        .slice(0, 2200);
 
       if (!cleanText) {
         res.status(400).json({ error: 'Testo non leggibile.' });
         return;
       }
 
-      // Split into sentence-aligned chunks up to ~2600 chars each (max 3 clips)
-      const speechChunks: string[] = [];
-      let remaining = cleanText;
-      while (remaining.length > 0 && speechChunks.length < 3) {
-        if (remaining.length <= 2600) {
-          speechChunks.push(remaining);
-          break;
-        }
-        const slice = remaining.slice(0, 2600);
-        const lastBreak = Math.max(
-          slice.lastIndexOf('. '),
-          slice.lastIndexOf('! '),
-          slice.lastIndexOf('? '),
-          slice.lastIndexOf('; ')
+      const ttsStrategies: Array<{
+        apiVersion: string;
+        model: string;
+        useSpeechMetadata: boolean;
+      }> = [
+        { apiVersion: 'v1beta', model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
+        { apiVersion: 'v1alpha', model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
+        { apiVersion: 'v1beta', model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: false },
+        { apiVersion: 'v1beta', model: 'gemini-3.8-flash-tts', useSpeechMetadata: false },
+      ];
+
+      const isSchemaOrFieldError = (err: unknown): boolean => {
+        const details = extractRawErrorDetails(err);
+        const msg = details.message.toLowerCase();
+        return (
+          details.code === 400 ||
+          msg.includes('invalid_argument') ||
+          msg.includes('unknown name') ||
+          msg.includes('cannot find field') ||
+          msg.includes('not found') ||
+          details.code === 404
         );
-        const cutIdx = lastBreak > 800 ? lastBreak + 1 : 2600;
-        speechChunks.push(remaining.slice(0, cutIdx).trim());
-        remaining = remaining.slice(cutIdx).trim();
-      }
+      };
 
-      const ai = createGeminiClient();
-      const wavBuffers: Buffer[] = [];
+      const isRateLimitError = (err: unknown): boolean => {
+        const details = extractRawErrorDetails(err);
+        const msg = details.message.toLowerCase();
+        return details.code === 429 || msg.includes('429') || msg.includes('resource_exhausted');
+      };
 
-      for (const chunk of speechChunks) {
-        let chunkResponse;
-        let lastErr: unknown;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            chunkResponse = await ai.models.generateContent({
-              model: 'gemini-3.8-flash-lite-tts',
+      let chunkResponse;
+      let lastErr: unknown;
+      const rateLimitedModels = new Set<string>();
+
+      for (const strategy of ttsStrategies) {
+        const strategyKey = `${strategy.apiVersion}:${strategy.model}:${strategy.useSpeechMetadata}`;
+        if (rejectedTtsStrategies.has(strategyKey) || rateLimitedModels.has(strategy.model)) {
+          continue;
+        }
+        const ttsAi = createGeminiClient(strategy.apiVersion);
+
+        try {
+          const partPayload = strategy.useSpeechMetadata
+            ? {
+                text: cleanText,
+                speechMetadata: {
+                  style:
+                    'Warm, expressive Italian male fantasy bard narrator, clear Italian pronunciation, calm epic storytelling cadence',
+                },
+              }
+            : { text: cleanText };
+
+          chunkResponse = await withTimeout(
+            ttsAi.models.generateContent({
+              model: strategy.model,
               contents: [
                 {
                   role: 'user',
-                  parts: [
-                    {
-                      text: chunk,
-                      speechMetadata: {
-                        style:
-                          'Warm, expressive Italian male fantasy bard narrator, clear Italian pronunciation, calm epic storytelling cadence',
-                      },
-                    },
-                  ],
+                  parts: [partPayload],
                 },
               ],
               config: {
@@ -456,47 +541,70 @@ async function startServer() {
                   },
                 },
               },
-            });
-            break;
-          } catch (err) {
-            lastErr = err;
-            if (!isTransientGeminiError(err) || attempt === 2) {
-              throw err;
-            }
-            await sleep(900 * Math.pow(2, attempt));
+            }),
+            25000
+          );
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (isSchemaOrFieldError(err)) {
+            rejectedTtsStrategies.add(strategyKey);
+            continue;
           }
-        }
-        if (!chunkResponse) {
-          throw lastErr || new Error('Impossibile generare l’audio.');
-        }
-
-        const base64Audio =
-          chunkResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (base64Audio) {
-          wavBuffers.push(Buffer.from(base64Audio, 'base64'));
+          if (isRateLimitError(err)) {
+            rateLimitedModels.add(strategy.model);
+            continue;
+          }
+          if (isTransientGeminiError(err)) {
+            await sleep(900);
+            continue;
+          }
+          throw err;
         }
       }
 
-      if (wavBuffers.length === 0) {
+      // If all models hit 429 burst limit, wait briefly and make one clean retry on flash-tts
+      if (!chunkResponse && lastErr && isRateLimitError(lastErr)) {
+        await sleep(3500);
+        try {
+          const retryAi = createGeminiClient('v1beta');
+          chunkResponse = await withTimeout(
+            retryAi.models.generateContent({
+              model: 'gemini-3.8-flash-tts',
+              contents: [{ role: 'user', parts: [{ text: cleanText }] }],
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: selectedVoice },
+                  },
+                },
+              },
+            }),
+            25000
+          );
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
+      }
+
+      if (!chunkResponse) {
+        throw lastErr || new Error('Impossibile generare l’audio.');
+      }
+
+      const parts = chunkResponse.candidates?.[0]?.content?.parts || [];
+      const audioPart = parts.find((p) => Boolean(p.inlineData?.data));
+      const base64Audio = audioPart?.inlineData?.data;
+      if (!base64Audio) {
         throw new Error('Nessun flusso audio generato dal modello TTS.');
       }
 
-      let combinedWav: Buffer;
-      if (wavBuffers.length === 1) {
-        combinedWav = wavBuffers[0];
-      } else {
-        const header = Buffer.from(wavBuffers[0].subarray(0, 44));
-        const pcmParts = wavBuffers.map((buf) => (buf.length > 44 ? buf.subarray(44) : buf));
-        const totalPcmLen = pcmParts.reduce((acc, b) => acc + b.length, 0);
-        header.writeUInt32LE(36 + totalPcmLen, 4);
-        header.writeUInt32LE(totalPcmLen, 40);
-        combinedWav = Buffer.concat([header, ...pcmParts]);
-      }
-
-      res.json({
-        audioBase64: combinedWav.toString('base64'),
-        mimeType: 'audio/wav',
-      });
+      const wavBuffer = Buffer.from(base64Audio, 'base64');
+      res.status(200);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Length', String(wavBuffer.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(wavBuffer);
     } catch (err: unknown) {
       const formatted = formatGeminiError(err);
       res.status(formatted.httpStatus).json({ error: formatted.message });
@@ -504,20 +612,21 @@ async function startServer() {
   });
 
   app.post('/api/bardo/extract', async (req, res) => {
-    try {
-      const { diaryText, chunkText, chunkIndex, totalChunks, existingNames } = req.body as {
-        diaryText?: string;
-        chunkText?: string;
-        chunkIndex?: number;
-        totalChunks?: number;
-        existingNames?: string[];
-      };
+    const { diaryText, chunkText, chunkIndex, totalChunks, existingNames } = req.body as {
+      diaryText?: string;
+      chunkText?: string;
+      chunkIndex?: number;
+      totalChunks?: number;
+      existingNames?: string[];
+    };
 
-      const sourceText = chunkText ?? diaryText;
-      if (!sourceText || !sourceText.trim()) {
-        res.status(400).json({ error: 'Il diario è vuoto. Collega un file da Drive o incolla gli appunti.' });
-        return;
-      }
+    const sourceText = chunkText ?? diaryText;
+    if (!sourceText || !sourceText.trim()) {
+      res.status(400).json({ error: 'Il diario è vuoto. Collega un file da Drive o incolla gli appunti.' });
+      return;
+    }
+
+    await withKeepAliveJson(res, async () => {
 
       const ai = createGeminiClient();
       const isSingleChunk = typeof chunkText === 'string' && chunkText.trim().length > 0;
@@ -566,7 +675,7 @@ async function startServer() {
         const chunkPrompt = [
           `Analizza la sezione ${displayIndex} di ${effectiveTotal} del seguente diario di campagna Pathfinder 2E.`,
           existingNames && existingNames.length > 0
-            ? `Elementi già presenti in archivio (evita duplicati identici): ${existingNames.slice(0, 150).join(', ')}`
+            ? `Elementi già presenti in archivio (NON ricrearli nemmeno con varianti di titolo, articoli o abbreviazioni): ${existingNames.slice(0, 350).join(', ')}`
             : '',
           'Estrai tutti i PNG/fazioni, luoghi, missioni, tesori/indizi rilevanti, eventi cronologici (timeline) ed eventuali note di gruppo (debiti, favori, cassa comune).',
           '',
@@ -583,6 +692,7 @@ async function startServer() {
             thinkingLevel: ThinkingLevel.LOW,
             responseMimeType: 'application/json',
             responseSchema: extractionSchema,
+            primaryTimeoutMs: 24000,
           });
         } catch (chunkErr) {
           if (completedChunks > 0 && isTransientGeminiError(chunkErr)) {
@@ -637,16 +747,28 @@ async function startServer() {
         completedChunks++;
       }
 
-      res.json({
+      return {
         extracted: merged,
         chunksProcessed: completedChunks,
         totalChunks: chunks.length,
         partialWarning,
-      });
-    } catch (err: unknown) {
-      const formatted = formatGeminiError(err);
-      res.status(formatted.httpStatus).json({ error: formatted.message });
+      };
+    });
+  });
+
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
     }
+    const status = (err as { status?: number })?.status || 400;
+    const msg =
+      status === 413
+        ? 'Il testo inviato supera il limite massimo per una singola richiesta (5 MB).'
+        : err instanceof Error
+        ? err.message
+        : 'Richiesta API non valida.';
+    res.status(status).json({ error: msg });
   });
 
   if (process.env.NODE_ENV !== 'production') {

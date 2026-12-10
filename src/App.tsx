@@ -8,8 +8,11 @@ import {
   FolderSync,
   Images,
   LogOut,
+  Map as MapIcon,
   MapPin,
   Menu,
+  Pause,
+  Play,
   ScrollText,
   Sparkles,
   Users,
@@ -24,11 +27,18 @@ import { EntryModal } from './components/EntryModal';
 import { GalleryView } from './components/GalleryView';
 import { ImportModal } from './components/ImportModal';
 import { LoginScreen } from './components/LoginScreen';
+import { MapsView } from './components/MapsView';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { TimelineView } from './components/TimelineView';
 import { WikiSectionView } from './components/WikiSectionView';
 import {
+  authorizeGoogleDrive,
+  checkRedirectSignIn,
+  formatFirestoreErrorMessage,
   getAccessToken,
   googleSignIn,
+  googleSignInWithRedirect,
+  isFirestoreQuotaError,
   logout,
   subscribeToAuth,
   testConnection,
@@ -38,13 +48,23 @@ import {
   batchAddGalleryImages,
   batchAddWikiEntries,
   createCampaign,
+  deduplicateWikiEntries,
   deleteCampaign,
+  deleteEmptyCronacheDrafts,
   deleteGalleryImage,
   deleteWikiEntry,
   disconnectCampaignDrive,
+  discoverAndRepairUserMemberships,
+  fetchCampaignOnce,
+  fetchGalleryOnce,
+  fetchUserMembershipsOnce,
   joinCampaignByInviteCode,
   leaveCampaign,
   loadDemoIntoCampaign,
+  pickPreferredCampaignId,
+  reconcileEntriesWithServer,
+  reconcileGalleryWithServer,
+  restoreCampaignBackup,
   saveWikiEntry,
   subscribeCampaign,
   subscribeEntries,
@@ -52,10 +72,13 @@ import {
   subscribeUserMemberships,
   updateCampaignDiary,
 } from './services/campaignService';
+import { timestampToMillis } from './services/localCacheDb';
 import { DriveAuthExpiredError, fetchDriveDocumentContent } from './services/driveService';
 import {
   CATEGORY_CONFIG,
+  type BardVoice,
   type Campaign,
+  type CampaignBackupFile,
   type ChatMessage,
   type GalleryImage,
   type NavTab,
@@ -63,28 +86,95 @@ import {
   type WikiCategory,
   type WikiEntry,
 } from './types';
-import { compressImageFile, parseSessions, splitTextIntoChunks } from './utils/campaignUtils';
+import {
+  compressImageFile,
+  DEMO_DIARY_TEXT,
+  DEMO_ENTRIES,
+  parseSessions,
+  splitTextIntoChunks,
+} from './utils/campaignUtils';
+import {
+  areEntryNamesDuplicate,
+  countDuplicateEntries,
+  findDuplicateGroups,
+} from './utils/entryDedupe';
 
 interface ToastState {
   message: string;
   tone: 'info' | 'success' | 'error';
 }
 
+async function postApiWithSessionRecovery(url: string, body: unknown): Promise<Response> {
+  const send = () =>
+    fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  let res = await send();
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (res.redirected || ct.includes('text/html')) {
+    await fetch('/api/health', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+    }).catch(() => undefined);
+    res = await send();
+  }
+  return res;
+}
+
 async function safeReadJsonResponse<T>(res: Response): Promise<T> {
   const raw = await res.text();
+  const trimmed = raw.trim();
   try {
-    return JSON.parse(raw) as T;
+    return JSON.parse(trimmed) as T;
   } catch {
     if (res.status === 504 || res.status === 502 || res.status === 503) {
       throw new Error(
         `Il server AI ha impiegato troppo tempo o è momentaneamente sovraccarico (HTTP ${res.status}). Riprova tra qualche istante.`
       );
     }
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('<!doctype') || lower.startsWith('<html') || lower.startsWith('<')) {
+      const titleMatch = trimmed.match(/<title[^>]*>([^<]{1,80})<\/title>/i);
+      const titleInfo = titleMatch?.[1]?.trim() ? ` · ${titleMatch[1].trim()}` : '';
+      throw new Error(
+        `La sessione di anteprima ha restituito una pagina HTML (HTTP ${res.status}${titleInfo}). Ricarica la pagina e riprova.`
+      );
+    }
     throw new Error(
-      raw && raw.length < 200 && !raw.trim().startsWith('<')
-        ? raw
-        : `Risposta non valida dal server (HTTP ${res.status}). Riprova tra qualche istante.`
+      trimmed && trimmed.length < 200
+        ? trimmed
+        : `Risposta incompleta o non valida dal server (HTTP ${res.status}). Riprova tra qualche istante.`
     );
+  }
+}
+
+interface LocalCampaignSnapshot {
+  memberships?: UserMembership[];
+  campaign?: Campaign | null;
+  entries?: WikiEntry[];
+}
+
+function readLocalCampaignSnapshot(uid: string): LocalCampaignSnapshot | null {
+  try {
+    const raw = localStorage.getItem(`pf2e_snapshot_${uid}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as LocalCampaignSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalCampaignSnapshot(uid: string, patch: LocalCampaignSnapshot): void {
+  try {
+    const prev = readLocalCampaignSnapshot(uid) || {};
+    const next: LocalCampaignSnapshot = { ...prev, ...patch };
+    localStorage.setItem(`pf2e_snapshot_${uid}`, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
   }
 }
 
@@ -97,7 +187,12 @@ export default function App() {
 
   const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get('join')?.trim().toUpperCase() || null;
+    const fromUrl = params.get('join')?.trim().toUpperCase();
+    if (fromUrl) {
+      sessionStorage.setItem('pf2e_pending_invite', fromUrl);
+      return fromUrl;
+    }
+    return sessionStorage.getItem('pf2e_pending_invite')?.trim().toUpperCase() || null;
   });
 
   const [memberships, setMemberships] = useState<UserMembership[]>([]);
@@ -106,6 +201,11 @@ export default function App() {
     localStorage.getItem('pf2e_active_campaign')
   );
   const [campaign, setCampaign] = useState<Campaign | null>(null);
+  const [campaignMissing, setCampaignMissing] = useState(false);
+  const [campaignLoadError, setCampaignLoadError] = useState<string | null>(null);
+  const [campaignLoadStalled, setCampaignLoadStalled] = useState(false);
+  const [offlineCacheBanner, setOfflineCacheBanner] = useState<string | null>(null);
+  const [loadRetryNonce, setLoadRetryNonce] = useState(0);
   const [entries, setEntries] = useState<WikiEntry[]>([]);
   const [gallery, setGallery] = useState<GalleryImage[]>([]);
 
@@ -114,6 +214,23 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatDraftInput, setChatDraftInput] = useState('');
+  const [selectedVoice, setSelectedVoice] = useState<BardVoice>('Charon');
+  const [loadingAudioId, setLoadingAudioId] = useState<string | null>(null);
+  const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
+  const [activeAudioChunk, setActiveAudioChunk] = useState<{
+    msgId: string;
+    index: number;
+    total: number;
+  } | null>(null);
+  const [audioResume, setAudioResume] = useState<{
+    msgId: string;
+    voice: BardVoice;
+    chunkIndex: number;
+    totalChunks: number;
+    currentTime: number;
+    interrupted?: boolean;
+  } | null>(null);
   const [isAsking, setIsAsking] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractProgress, setExtractProgress] = useState<{
@@ -123,6 +240,9 @@ export default function App() {
   } | null>(null);
   const [isSyncingDrive, setIsSyncingDrive] = useState(false);
   const [isUploadingGallery, setIsUploadingGallery] = useState(false);
+  const [isCleaningDrafts, setIsCleaningDrafts] = useState(false);
+  const [isDeduplicating, setIsDeduplicating] = useState(false);
+  const [galleryActivatedCampaignId, setGalleryActivatedCampaignId] = useState<string | null>(null);
 
   const [importOpen, setImportOpen] = useState(false);
   const [editDiaryOpen, setEditDiaryOpen] = useState(false);
@@ -133,14 +253,343 @@ export default function App() {
     entry: WikiEntry | null;
   }>({ open: false, category: 'npcs', entry: null });
 
-  const autoCreatedRef = useRef(false);
+  const repairCheckedRef = useRef(false);
+  const joiningInviteRef = useRef(false);
+  const entriesCountRef = useRef(0);
+  const galleryCountRef = useRef(0);
+  const galleryActivatedRef = useRef<string | null>(null);
+  const lastCampaignUpdatedAtMsRef = useRef<{ campaignId: string; ms: number } | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const inflightAudioRef = useRef<Map<string, Promise<string>>>(new Map());
+  const prefetchTimerRef = useRef<number | null>(null);
+  const activeAudioMetaRef = useRef<{
+    msgId: string;
+    voice: BardVoice;
+    chunkIndex: number;
+    totalChunks: number;
+  } | null>(null);
+  const playSessionRef = useRef(0);
 
   const showToast = (message: string, tone: ToastState['tone'] = 'info') => {
-    setToast({ message, tone });
+    const cleanMessage = message.trim().startsWith('{')
+      ? formatFirestoreErrorMessage(message)
+      : message;
+    setToast({ message: cleanMessage, tone });
+  };
+
+  const clearPrefetchTimer = () => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  };
+
+  const stopBardoAudio = (preserveCheckpoint = false) => {
+    playSessionRef.current += 1;
+    clearPrefetchTimer();
+    const meta = activeAudioMetaRef.current;
+    const activeEl = audioRef.current;
+    if (preserveCheckpoint && meta && activeEl) {
+      const time = Math.max(0, activeEl.currentTime || 0);
+      setAudioResume({
+        msgId: meta.msgId,
+        voice: meta.voice,
+        chunkIndex: meta.chunkIndex,
+        totalChunks: meta.totalChunks,
+        currentTime: time,
+        interrupted: false,
+      });
+    } else if (!preserveCheckpoint) {
+      setAudioResume(null);
+    }
+    if (activeEl) {
+      activeEl.pause();
+      activeEl.currentTime = 0;
+      audioRef.current = null;
+    }
+    activeAudioMetaRef.current = null;
+    setActiveAudioChunk(null);
+    setPlayingAudioId(null);
+  };
+
+  const clearBardoAudioCache = () => {
+    stopBardoAudio(false);
+    inflightAudioRef.current.clear();
+    for (const url of audioCacheRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    audioCacheRef.current.clear();
+  };
+
+  useEffect(() => {
+    return () => {
+      playSessionRef.current += 1;
+      clearPrefetchTimer();
+      inflightAudioRef.current.clear();
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+      for (const url of audioCacheRef.current.values()) {
+        URL.revokeObjectURL(url);
+      }
+      audioCacheRef.current.clear();
+    };
+  }, []);
+
+  const splitSpeechChunks = (rawText: string, maxLen = 2100): string[] => {
+    const cleaned = rawText
+      .replace(/<\/?u>/gi, '')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/^\s*[-*•]\s+/gm, '')
+      .replace(/^\s*>\s+/gm, '')
+      .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/\*([^*\n]+)\*/g, '$1')
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/\n{2,}/g, '. ')
+      .replace(/\n/g, ', ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+
+    if (!cleaned) return [];
+    const chunks: string[] = [];
+    let remaining = cleaned;
+    while (remaining.length > 0 && chunks.length < 4) {
+      if (remaining.length <= maxLen) {
+        chunks.push(remaining);
+        break;
+      }
+      const slice = remaining.slice(0, maxLen);
+      const lastBreak = Math.max(
+        slice.lastIndexOf('. '),
+        slice.lastIndexOf('! '),
+        slice.lastIndexOf('? '),
+        slice.lastIndexOf('; ')
+      );
+      const cutIdx = lastBreak > 500 ? lastBreak + 1 : maxLen;
+      chunks.push(remaining.slice(0, cutIdx).trim());
+      remaining = remaining.slice(cutIdx).trim();
+    }
+    return chunks.filter(Boolean);
+  };
+
+  const fetchSpeechChunkUrl = async (
+    chunkText: string,
+    voice: BardVoice,
+    cacheKey: string,
+    sessionId: number
+  ): Promise<string> => {
+    const cached = audioCacheRef.current.get(cacheKey);
+    if (cached) return cached;
+
+    const existingPromise = inflightAudioRef.current.get(cacheKey);
+    if (existingPromise) return existingPromise;
+
+    const promise = (async () => {
+      let attempt = 0;
+      while (attempt < 2) {
+        attempt += 1;
+        const res = await postApiWithSessionRecovery('/api/bardo/speak', {
+          text: chunkText,
+          voiceName: voice,
+        });
+
+        if (res.status === 429 && attempt === 1) {
+          await new Promise((r) => window.setTimeout(r, 5000));
+          if (playSessionRef.current !== sessionId) {
+            throw new Error('Riproduzione annullata.');
+          }
+          continue;
+        }
+
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.ok || ct.includes('application/json')) {
+          const errData = await safeReadJsonResponse<{ error?: string }>(res);
+          throw new Error(
+            errData.error || `Impossibile generare la voce del Bardo (HTTP ${res.status}).`
+          );
+        }
+        if (ct.includes('text/html')) {
+          throw new Error(
+            'La sessione di anteprima ha restituito una pagina HTML invece dell’audio. Ricarica la pagina e riprova.'
+          );
+        }
+
+        const blob = await res.blob();
+        if (blob.size < 44) {
+          throw new Error(`Audio vuoto o non valido ricevuto dal server (HTTP ${res.status}).`);
+        }
+        const url = URL.createObjectURL(blob);
+        audioCacheRef.current.set(cacheKey, url);
+        return url;
+      }
+      throw new Error('Limite temporaneo di richieste audio raggiunto. Attendi qualche secondo e riprova.');
+    })().finally(() => {
+      inflightAudioRef.current.delete(cacheKey);
+    });
+
+    inflightAudioRef.current.set(cacheKey, promise);
+    return promise;
+  };
+
+  const handleToggleSpeak = async (msg: ChatMessage, forceRestart = false) => {
+    if (!forceRestart && playingAudioId === msg.id) {
+      stopBardoAudio(true);
+      return;
+    }
+    if (loadingAudioId) return;
+
+    const voice = selectedVoice;
+    const chunks = splitSpeechChunks(msg.content);
+    if (chunks.length === 0) {
+      showToast('Nessun testo leggibile in questo messaggio.', 'error');
+      return;
+    }
+
+    const canResume =
+      !forceRestart &&
+      audioResume &&
+      audioResume.msgId === msg.id &&
+      audioResume.voice === voice;
+
+    const startIndex = canResume
+      ? Math.min(Math.max(0, audioResume.chunkIndex), chunks.length - 1)
+      : 0;
+    const startTime = canResume ? Math.max(0, audioResume.currentTime) : 0;
+
+    stopBardoAudio(false);
+    const sessionId = playSessionRef.current;
+
+    const playChunk = async (index: number, seekTime = 0) => {
+      if (playSessionRef.current !== sessionId) return;
+      clearPrefetchTimer();
+
+      const cacheKey = `${msg.id}:${voice}:${index}`;
+      setLoadingAudioId(msg.id);
+
+      let audioUrl: string;
+      try {
+        audioUrl = await fetchSpeechChunkUrl(chunks[index], voice, cacheKey, sessionId);
+      } catch (err) {
+        if (playSessionRef.current === sessionId) {
+          activeAudioMetaRef.current = null;
+          setActiveAudioChunk(null);
+          setPlayingAudioId(null);
+          setAudioResume({
+            msgId: msg.id,
+            voice,
+            chunkIndex: index,
+            totalChunks: chunks.length,
+            currentTime: seekTime,
+            interrupted: true,
+          });
+          showToast(
+            `${
+              err instanceof Error ? err.message : 'Errore durante la sintesi vocale.'
+            } Clicca «Riprendi» per continuare da questo punto.`,
+            'error'
+          );
+        }
+        return;
+      } finally {
+        setLoadingAudioId(null);
+      }
+
+      if (playSessionRef.current !== sessionId) return;
+
+      // Delay prefetch of next chunk by 15s while current audio plays to avoid RPM bursts
+      if (index + 1 < chunks.length) {
+        const nextKey = `${msg.id}:${voice}:${index + 1}`;
+        if (!audioCacheRef.current.has(nextKey)) {
+          prefetchTimerRef.current = window.setTimeout(() => {
+            if (playSessionRef.current !== sessionId) return;
+            fetchSpeechChunkUrl(chunks[index + 1], voice, nextKey, sessionId).catch(
+              () => undefined
+            );
+          }, 15000);
+        }
+      }
+
+      const audio = new Audio(audioUrl);
+      audioRef.current = audio;
+      activeAudioMetaRef.current = {
+        msgId: msg.id,
+        voice,
+        chunkIndex: index,
+        totalChunks: chunks.length,
+      };
+      setActiveAudioChunk({ msgId: msg.id, index, total: chunks.length });
+      setPlayingAudioId(msg.id);
+
+      if (seekTime > 0) {
+        const applySeek = () => {
+          if (Number.isFinite(audio.duration) && seekTime < audio.duration - 0.5) {
+            audio.currentTime = seekTime;
+          } else if (!Number.isFinite(audio.duration)) {
+            audio.currentTime = seekTime;
+          }
+        };
+        if (audio.readyState >= 1) {
+          applySeek();
+        } else {
+          audio.addEventListener('loadedmetadata', applySeek, { once: true });
+        }
+      }
+
+      audio.onended = () => {
+        if (playSessionRef.current !== sessionId) return;
+        if (index + 1 < chunks.length) {
+          void playChunk(index + 1, 0);
+        } else {
+          if (audioRef.current === audio) {
+            audioRef.current = null;
+          }
+          activeAudioMetaRef.current = null;
+          setActiveAudioChunk(null);
+          setPlayingAudioId(null);
+          setAudioResume(null);
+        }
+      };
+      audio.onerror = () => {
+        const savedTime = Math.max(0, audio.currentTime || seekTime || 0);
+        if (audioRef.current === audio) {
+          audioRef.current = null;
+          activeAudioMetaRef.current = null;
+          setActiveAudioChunk(null);
+          setPlayingAudioId(null);
+        }
+        if (playSessionRef.current === sessionId) {
+          setAudioResume({
+            msgId: msg.id,
+            voice,
+            chunkIndex: index,
+            totalChunks: chunks.length,
+            currentTime: savedTime,
+            interrupted: true,
+          });
+          showToast(
+            'Impossibile riprodurre questo segmento audio. Clicca «Riprendi» per riprovare da qui.',
+            'error'
+          );
+        }
+      };
+      try {
+        await audio.play();
+      } catch {
+        stopBardoAudio(true);
+        showToast('Riproduzione bloccata dal browser. Clicca «Riprendi» per continuare.', 'error');
+      }
+    };
+
+    await playChunk(startIndex, startTime);
   };
 
   useEffect(() => {
     testConnection();
+    checkRedirectSignIn();
     const unsub = subscribeToAuth((nextUser, hasToken) => {
       setUser(nextUser);
       setAccessToken(hasToken ? getAccessToken() : null);
@@ -151,32 +600,71 @@ export default function App() {
         setCampaign(null);
         setEntries([]);
         setGallery([]);
-        autoCreatedRef.current = false;
+        setChatMessages([]);
+        setChatDraftInput('');
+        clearBardoAudioCache();
+        repairCheckedRef.current = false;
       }
     });
     return unsub;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const isMemberOfActiveCampaign = Boolean(
+    activeCampaignId && memberships.some((m) => m.campaignId === activeCampaignId)
+  );
 
   // Subscribe to user's campaigns
   useEffect(() => {
     if (!user) return;
-    const unsub = subscribeUserMemberships(user.uid, (list) => {
-      setMemberships(list);
-      setMembershipsLoaded(true);
-    });
+    setCampaignLoadError(null);
+    const unsub = subscribeUserMemberships(
+      user.uid,
+      (list) => {
+        setCampaignLoadError(null);
+        setOfflineCacheBanner(null);
+        setMemberships(list);
+        setMembershipsLoaded(true);
+        writeLocalCampaignSnapshot(user.uid, { memberships: list });
+      },
+      (err) => {
+        if (isFirestoreQuotaError(err)) {
+          const cached = readLocalCampaignSnapshot(user.uid);
+          if (cached?.campaign) {
+            if (cached.memberships?.length) {
+              setMemberships(cached.memberships);
+            }
+            setActiveCampaignId(cached.campaign.id);
+            setCampaign(cached.campaign);
+            setEntries(cached.entries || []);
+            setMembershipsLoaded(true);
+            setCampaignLoadError(null);
+            setOfflineCacheBanner(
+              'Modalità lettura locale: la quota giornaliera gratuita di Firestore è stata raggiunta oggi. Puoi consultare diario, schede e usare il Bardo AI; la sincronizzazione riprenderà al reset giornaliero.'
+            );
+            return;
+          }
+        }
+        setCampaignLoadError(formatFirestoreErrorMessage(err));
+        setMembershipsLoaded(true);
+      }
+    );
     return unsub;
-  }, [user]);
+  }, [user, loadRetryNonce]);
 
-  // Handle pending invite code or auto-create initial campaign
+  // Handle pending invite code, membership repair, and preferred campaign selection (never auto-create duplicates)
   useEffect(() => {
     if (!user || !membershipsLoaded) return;
 
     const handleMembershipFlow = async () => {
+      if (joiningInviteRef.current) return;
+
       if (pendingInviteCode) {
         const code = pendingInviteCode;
-        setPendingInviteCode(null);
+        joiningInviteRef.current = true;
         try {
           const joinedId = await joinCampaignByInviteCode(user, code);
+          setCampaignMissing(false);
           setActiveCampaignId(joinedId);
           localStorage.setItem('pf2e_active_campaign', joinedId);
           window.history.replaceState({}, '', window.location.pathname);
@@ -186,55 +674,256 @@ export default function App() {
             err instanceof Error ? err.message : 'Codice invito non valido.',
             'error'
           );
+        } finally {
+          sessionStorage.removeItem('pf2e_pending_invite');
+          setPendingInviteCode(null);
+          joiningInviteRef.current = false;
         }
         return;
       }
 
-      if (memberships.length === 0 && !autoCreatedRef.current) {
-        autoCreatedRef.current = true;
+      if (
+        memberships.length === 0 &&
+        !repairCheckedRef.current &&
+        !joiningInviteRef.current &&
+        !campaignLoadError &&
+        !offlineCacheBanner
+      ) {
+        repairCheckedRef.current = true;
         try {
-          const newId = await createCampaign(user, 'Cronache di Golarion', 'Pathfinder 2E');
-          setActiveCampaignId(newId);
-          localStorage.setItem('pf2e_active_campaign', newId);
+          const recovered = await discoverAndRepairUserMemberships(user);
+          if (recovered.length > 0) {
+            setMemberships(recovered);
+            const preferredId = pickPreferredCampaignId(recovered);
+            if (preferredId) {
+              setCampaignMissing(false);
+              setActiveCampaignId(preferredId);
+              localStorage.setItem('pf2e_active_campaign', preferredId);
+            }
+          }
         } catch (err) {
-          autoCreatedRef.current = false;
-          showToast(
-            err instanceof Error ? err.message : 'Impossibile creare la campagna iniziale.',
-            'error'
-          );
+          if (!isFirestoreQuotaError(err)) {
+            console.warn('Verifica campagne esistenti non riuscita:', formatFirestoreErrorMessage(err));
+          }
         }
         return;
       }
 
       if (memberships.length > 0) {
-        autoCreatedRef.current = true;
         const valid = memberships.some((m) => m.campaignId === activeCampaignId);
         if (!valid) {
-          const firstId = memberships[0].campaignId;
-          setActiveCampaignId(firstId);
-          localStorage.setItem('pf2e_active_campaign', firstId);
+          const preferredId = pickPreferredCampaignId(memberships);
+          if (preferredId) {
+            setCampaignMissing(false);
+            setActiveCampaignId(preferredId);
+            localStorage.setItem('pf2e_active_campaign', preferredId);
+          }
         }
       }
     };
 
     handleMembershipFlow();
-  }, [user, membershipsLoaded, memberships, activeCampaignId, pendingInviteCode]);
+  }, [
+    user,
+    membershipsLoaded,
+    memberships,
+    activeCampaignId,
+    pendingInviteCode,
+    campaignLoadError,
+    offlineCacheBanner,
+  ]);
 
-  // Subscribe to active campaign, entries, and gallery only after verified membership
   useEffect(() => {
-    if (!user || !membershipsLoaded || !activeCampaignId) return;
-    const isMember = memberships.some((m) => m.campaignId === activeCampaignId);
-    if (!isMember) return;
+    entriesCountRef.current = entries.length;
+  }, [entries.length]);
 
-    const unsubCamp = subscribeCampaign(activeCampaignId, setCampaign);
-    const unsubEntries = subscribeEntries(activeCampaignId, setEntries);
-    const unsubGallery = subscribeGallery(activeCampaignId, setGallery);
+  useEffect(() => {
+    galleryCountRef.current = gallery.length;
+  }, [gallery.length]);
+
+  useEffect(() => {
+    galleryActivatedRef.current = galleryActivatedCampaignId;
+  }, [galleryActivatedCampaignId]);
+
+  useEffect(() => {
+    if (activeTab === 'gallery' && activeCampaignId && isMemberOfActiveCampaign) {
+      setGalleryActivatedCampaignId(activeCampaignId);
+    }
+  }, [activeTab, activeCampaignId, isMemberOfActiveCampaign]);
+
+  useEffect(() => {
+    setGallery([]);
+    lastCampaignUpdatedAtMsRef.current = null;
+    if (activeTab !== 'gallery') {
+      setGalleryActivatedCampaignId(null);
+    } else if (activeCampaignId) {
+      setGalleryActivatedCampaignId(activeCampaignId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCampaignId]);
+
+  // Subscribe to active campaign and delta-synced entries only after verified membership
+  useEffect(() => {
+    if (!user || !membershipsLoaded || !activeCampaignId || !isMemberOfActiveCampaign) return;
+
+    setCampaignMissing(false);
+    setCampaignLoadError(null);
+
+    const unsubCamp = subscribeCampaign(
+      activeCampaignId,
+      (nextCamp) => {
+        setCampaignLoadError(null);
+        setOfflineCacheBanner(null);
+        if (!nextCamp) {
+          setCampaign(null);
+          setCampaignMissing(true);
+        } else {
+          setCampaignMissing(false);
+          setCampaignLoadStalled(false);
+          setCampaign(nextCamp);
+          writeLocalCampaignSnapshot(user.uid, { campaign: nextCamp });
+
+          const nextUpdatedMs = timestampToMillis(nextCamp.updatedAt);
+          const prevMeta = lastCampaignUpdatedAtMsRef.current;
+          if (prevMeta && prevMeta.campaignId === nextCamp.id && nextUpdatedMs > prevMeta.ms) {
+            void reconcileEntriesWithServer(nextCamp.id, entriesCountRef.current).then((list) => {
+              if (list) setEntries(list);
+            });
+            if (galleryActivatedRef.current === nextCamp.id) {
+              void reconcileGalleryWithServer(nextCamp.id, galleryCountRef.current).then((list) => {
+                if (list) setGallery(list);
+              });
+            }
+          }
+          lastCampaignUpdatedAtMsRef.current = { campaignId: nextCamp.id, ms: nextUpdatedMs };
+        }
+      },
+      (err) => {
+        if (isFirestoreQuotaError(err)) {
+          const cached = readLocalCampaignSnapshot(user.uid);
+          if (cached?.campaign && cached.campaign.id === activeCampaignId) {
+            setCampaign(cached.campaign);
+            setEntries(cached.entries || []);
+            setCampaignLoadError(null);
+            setOfflineCacheBanner(
+              'Modalità lettura locale: la quota giornaliera gratuita di Firestore è stata raggiunta oggi. Puoi consultare diario, schede e usare il Bardo AI.'
+            );
+            return;
+          }
+        }
+        setCampaignLoadError(formatFirestoreErrorMessage(err));
+      }
+    );
+    const unsubEntries = subscribeEntries(
+      activeCampaignId,
+      (list) => {
+        setEntries(list);
+        writeLocalCampaignSnapshot(user.uid, { entries: list });
+      },
+      (err) => {
+        console.warn('Errore caricamento schede wiki:', formatFirestoreErrorMessage(err));
+      }
+    );
     return () => {
       unsubCamp();
       unsubEntries();
+    };
+  }, [user, membershipsLoaded, isMemberOfActiveCampaign, activeCampaignId, loadRetryNonce]);
+
+  // Lazy-subscribe to Gallery only when the user actually opens the Galleria tab
+  useEffect(() => {
+    if (
+      !user ||
+      !membershipsLoaded ||
+      !activeCampaignId ||
+      !isMemberOfActiveCampaign ||
+      galleryActivatedCampaignId !== activeCampaignId
+    ) {
+      return;
+    }
+    const unsubGallery = subscribeGallery(activeCampaignId, setGallery, (err) => {
+      console.warn('Errore caricamento galleria:', formatFirestoreErrorMessage(err));
+    });
+    return () => {
       unsubGallery();
     };
-  }, [user, membershipsLoaded, memberships, activeCampaignId]);
+  }, [
+    user,
+    membershipsLoaded,
+    isMemberOfActiveCampaign,
+    activeCampaignId,
+    galleryActivatedCampaignId,
+    loadRetryNonce,
+  ]);
+
+  // Watchdog & one-shot fallback if Firestore real-time stream stalls (never fires when already errored)
+  useEffect(() => {
+    if (!user || campaign || campaignLoadError || campaignMissing) {
+      setCampaignLoadStalled(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      try {
+        const list = await fetchUserMembershipsOnce(user.uid);
+        if (cancelled) return;
+        setMemberships(list);
+        setMembershipsLoaded(true);
+        writeLocalCampaignSnapshot(user.uid, { memberships: list });
+
+        const targetId =
+          list.find((m) => m.campaignId === activeCampaignId)?.campaignId ||
+          pickPreferredCampaignId(list);
+        if (targetId) {
+          if (targetId !== activeCampaignId) {
+            setActiveCampaignId(targetId);
+            localStorage.setItem('pf2e_active_campaign', targetId);
+          }
+          const camp = await fetchCampaignOnce(targetId);
+          if (cancelled) return;
+          if (camp) {
+            setCampaignMissing(false);
+            setCampaignLoadError(null);
+            setCampaign(camp);
+            writeLocalCampaignSnapshot(user.uid, { campaign: camp });
+            return;
+          }
+          setCampaignMissing(true);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          if (isFirestoreQuotaError(err)) {
+            const cached = readLocalCampaignSnapshot(user.uid);
+            if (cached?.campaign) {
+              if (cached.memberships?.length) {
+                setMemberships(cached.memberships);
+              }
+              setActiveCampaignId(cached.campaign.id);
+              setCampaign(cached.campaign);
+              setEntries(cached.entries || []);
+              setMembershipsLoaded(true);
+              setCampaignLoadError(null);
+              setOfflineCacheBanner(
+                'Modalità lettura locale: la quota giornaliera gratuita di Firestore è stata raggiunta oggi. Puoi consultare diario, schede e usare il Bardo AI.'
+              );
+              return;
+            }
+          }
+          setCampaignLoadError(formatFirestoreErrorMessage(err));
+        }
+      }
+      if (!cancelled) {
+        setCampaignLoadStalled(true);
+      }
+    }, 8000);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [user, campaign, campaignLoadError, campaignMissing, activeCampaignId, loadRetryNonce]);
 
   const entriesByCat = useMemo(() => {
     const grouped: Record<WikiCategory, WikiEntry[]> = {
@@ -252,6 +941,8 @@ export default function App() {
     }
     return grouped;
   }, [entries]);
+
+  const duplicateSummary = useMemo(() => countDuplicateEntries(entries), [entries]);
 
   const sessionsCount = useMemo(
     () => (campaign ? parseSessions(campaign.diaryText).length : 0),
@@ -274,8 +965,21 @@ export default function App() {
     }
   };
 
+  const handleGoogleSignInRedirect = async () => {
+    setIsSigningIn(true);
+    setLoginError(null);
+    try {
+      await googleSignInWithRedirect();
+    } catch (err) {
+      setLoginError(
+        err instanceof Error ? err.message : 'Accesso con Google non completato.'
+      );
+      setIsSigningIn(false);
+    }
+  };
+
   const handleReauthorizeDrive = async (): Promise<string | null> => {
-    const res = await googleSignIn();
+    const res = await authorizeGoogleDrive();
     setUser(res.user);
     setAccessToken(res.accessToken);
     return res.accessToken;
@@ -293,18 +997,14 @@ export default function App() {
     setIsAsking(true);
 
     try {
-      const res = await fetch('/api/bardo/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question,
-          diaryText: campaign.diaryText,
-          campaignName: campaign.name,
-          history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
-        }),
+      const res = await postApiWithSessionRecovery('/api/bardo/chat', {
+        question,
+        diaryText: campaign.diaryText,
+        campaignName: campaign.name,
+        history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
       });
       const data = await safeReadJsonResponse<{ answer?: string; error?: string }>(res);
-      if (!res.ok) {
+      if (!res.ok || data.error) {
         throw new Error(data.error || 'Il Bardo non è riuscito a rispondere.');
       }
       setChatMessages((prev) => [
@@ -339,7 +1039,22 @@ export default function App() {
     setIsExtracting(true);
     setExtractProgress({ current: 1, total: chunks.length, added: 0 });
 
-    const existingSet = new Set(entries.map((e) => e.name.trim().toLowerCase()));
+    const existingByCat: Record<WikiCategory, string[]> = {
+      npcs: entriesByCat.npcs.map((e) => e.name),
+      locations: entriesByCat.locations.map((e) => e.name),
+      quests: entriesByCat.quests.map((e) => e.name),
+      loot: entriesByCat.loot.map((e) => e.name),
+      timeline: entriesByCat.timeline.map((e) => e.name),
+      party: entriesByCat.party.map((e) => e.name),
+    };
+    const exactNameByCat: Record<WikiCategory, Set<string>> = {
+      npcs: new Set(entriesByCat.npcs.map((e) => e.name.trim().toLowerCase())),
+      locations: new Set(entriesByCat.locations.map((e) => e.name.trim().toLowerCase())),
+      quests: new Set(entriesByCat.quests.map((e) => e.name.trim().toLowerCase())),
+      loot: new Set(entriesByCat.loot.map((e) => e.name.trim().toLowerCase())),
+      timeline: new Set(entriesByCat.timeline.map((e) => e.name.trim().toLowerCase())),
+      party: new Set(entriesByCat.party.map((e) => e.name.trim().toLowerCase())),
+    };
     const knownNames = entries.map((e) => e.name);
     let totalAdded = 0;
     let nextTimelineOrder = entriesByCat.timeline.reduce(
@@ -354,15 +1069,11 @@ export default function App() {
         setExtractProgress({ current: i + 1, total: chunks.length, added: totalAdded });
 
         try {
-          const res = await fetch('/api/bardo/extract', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              chunkText: chunks[i],
-              chunkIndex: i,
-              totalChunks: chunks.length,
-              existingNames: knownNames.slice(-150),
-            }),
+          const res = await postApiWithSessionRecovery('/api/bardo/extract', {
+            chunkText: chunks[i],
+            chunkIndex: i,
+            totalChunks: chunks.length,
+            existingNames: knownNames.slice(-350),
           });
 
           const data = await safeReadJsonResponse<{
@@ -390,13 +1101,20 @@ export default function App() {
             (cat) => {
               const list = Array.isArray(data.extracted?.[cat]) ? data.extracted[cat] : [];
               for (const item of list) {
-                const norm = (item.name || '').trim().toLowerCase();
-                if (norm && !existingSet.has(norm)) {
-                  existingSet.add(norm);
-                  knownNames.push(item.name);
+                const trimmedName = (item.name || '').trim();
+                const norm = trimmedName.toLowerCase();
+                if (!norm) continue;
+                const alreadyExact = exactNameByCat[cat].has(norm);
+                const alreadySimilar = existingByCat[cat].some((existingName) =>
+                  areEntryNamesDuplicate(existingName, trimmedName)
+                );
+                if (!alreadyExact && !alreadySimilar) {
+                  exactNameByCat[cat].add(norm);
+                  existingByCat[cat].push(trimmedName);
+                  knownNames.push(trimmedName);
                   toInsert.push({
                     category: cat,
-                    name: item.name,
+                    name: trimmedName,
                     role: item.role || '',
                     status: item.status || '',
                     desc: item.desc || '',
@@ -408,8 +1126,27 @@ export default function App() {
           );
 
           if (toInsert.length > 0) {
-            const added = await batchAddWikiEntries(campaign.id, user.uid, toInsert);
-            totalAdded += added;
+            if (campaign.id === 'local_offline') {
+              const localNew: WikiEntry[] = toInsert.map((item, idx) => ({
+                id: `local_${Date.now()}_${i}_${idx}`,
+                category: item.category,
+                name: item.name,
+                role: item.role,
+                status: item.status,
+                desc: item.desc,
+                order: item.order ?? null,
+                createdBy: user.uid,
+              }));
+              setEntries((prev) => {
+                const updated = [...prev, ...localNew];
+                writeLocalCampaignSnapshot(user.uid, { entries: updated });
+                return updated;
+              });
+              totalAdded += localNew.length;
+            } else {
+              const added = await batchAddWikiEntries(campaign.id, user.uid, toInsert);
+              totalAdded += added;
+            }
           }
           completedChunks++;
           setExtractProgress({ current: i + 1, total: chunks.length, added: totalAdded });
@@ -444,6 +1181,110 @@ export default function App() {
     }
   };
 
+  const handleDeduplicateEntries = async (onlyCategory?: WikiCategory) => {
+    if (!campaign || !user || isDeduplicating) return;
+    setIsDeduplicating(true);
+    try {
+      if (campaign.id === 'local_offline') {
+        const targetPool = onlyCategory
+          ? entries.filter((e) => e.category === onlyCategory)
+          : entries;
+        const groups = findDuplicateGroups(targetPool);
+        if (groups.length === 0) {
+          showToast('Nessun doppione rilevato.', 'info');
+          return;
+        }
+        const deletedIds = new Set<string>();
+        const keeperReplacements = new Map<string, WikiEntry>();
+        for (const g of groups) {
+          if (g.needsKeeperUpdate) {
+            keeperReplacements.set(g.keeper.id, {
+              ...g.keeper,
+              desc: g.mergedDesc,
+              role: g.mergedRole,
+              status: g.mergedStatus,
+              image: g.mergedImage,
+              order: g.mergedOrder,
+            });
+          }
+          for (const dup of g.duplicates) {
+            deletedIds.add(dup.id);
+          }
+        }
+        const updated = entries
+          .filter((e) => !deletedIds.has(e.id))
+          .map((e) => keeperReplacements.get(e.id) || e);
+        setEntries(updated);
+        writeLocalCampaignSnapshot(user.uid, { entries: updated });
+        showToast(
+          `Rimossi ${deletedIds.size} ${deletedIds.size === 1 ? 'doppione' : 'doppioni'} (uniti in ${groups.length} ${groups.length === 1 ? 'scheda' : 'schede'}).`,
+          'success'
+        );
+        return;
+      }
+
+      const res = await deduplicateWikiEntries(campaign.id, entries, onlyCategory);
+      if (res.deletedCount === 0) {
+        showToast('Nessun doppione rilevato.', 'info');
+        return;
+      }
+      setEntries(res.updatedEntries);
+      writeLocalCampaignSnapshot(user.uid, { entries: res.updatedEntries });
+      showToast(
+        `Rimossi ${res.deletedCount} ${res.deletedCount === 1 ? 'doppione' : 'doppioni'} (uniti in ${res.groupsCleaned} ${res.groupsCleaned === 1 ? 'scheda' : 'schede'}).`,
+        'success'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? formatFirestoreErrorMessage(err) : 'Errore durante la pulizia dei doppioni.',
+        'error'
+      );
+    } finally {
+      setIsDeduplicating(false);
+    }
+  };
+
+  const enterOfflineFallbackMode = () => {
+    if (!user) return;
+    const cached = readLocalCampaignSnapshot(user.uid);
+    if (cached?.campaign) {
+      if (cached.memberships?.length) {
+        setMemberships(cached.memberships);
+      }
+      setActiveCampaignId(cached.campaign.id);
+      setCampaign(cached.campaign);
+      setEntries(cached.entries || []);
+      setMembershipsLoaded(true);
+      setCampaignLoadError(null);
+      setCampaignLoadStalled(false);
+      setOfflineCacheBanner(
+        'Modalità lettura locale: la quota giornaliera gratuita di Firestore è stata raggiunta oggi. Puoi consultare diario, schede e usare il Bardo AI.'
+      );
+      return;
+    }
+
+    const offlineCamp: Campaign = {
+      id: 'local_offline',
+      name: 'Cronache di Golarion (Modalità Locale)',
+      system: 'Pathfinder 2E',
+      diaryText: '',
+      driveFileId: null,
+      driveFileName: null,
+      ownerId: user.uid,
+      inviteCode: 'LOCALE',
+      memberUids: [user.uid],
+    };
+    setCampaign(offlineCamp);
+    setEntries([]);
+    setMembershipsLoaded(true);
+    setCampaignLoadError(null);
+    setCampaignLoadStalled(false);
+    writeLocalCampaignSnapshot(user.uid, { campaign: offlineCamp, entries: [] });
+    setOfflineCacheBanner(
+      'Modalità locale temporanea: quota giornaliera di Firestore esaurita per oggi. Puoi importare un file/diario, estrarre la Wiki e usare il Bardo AI in locale.'
+    );
+  };
+
   const handleSaveImportedDiary = async (
     text: string,
     stagedImages: Array<{ title: string; dataUrl: string }>,
@@ -451,6 +1292,22 @@ export default function App() {
     driveMeta?: { fileId: string; fileName: string } | null
   ) => {
     if (!campaign || !user) return;
+    if (campaign.id === 'local_offline') {
+      const updatedCamp: Campaign = {
+        ...campaign,
+        diaryText: text,
+        driveFileId: driveMeta?.fileId ?? campaign.driveFileId ?? null,
+        driveFileName: driveMeta?.fileName ?? campaign.driveFileName ?? null,
+      };
+      setCampaign(updatedCamp);
+      writeLocalCampaignSnapshot(user.uid, { campaign: updatedCamp });
+      showToast('Diario salvato nella sessione locale temporanea.', 'success');
+      if (runAi) {
+        await handleExtractWiki(text);
+      }
+      return;
+    }
+
     await updateCampaignDiary(campaign.id, text, driveMeta);
 
     const existingUrls = new Set(gallery.map((g) => g.dataUrl));
@@ -504,6 +1361,19 @@ export default function App() {
         }
       }
 
+      if (campaign.id === 'local_offline') {
+        const updatedCamp: Campaign = {
+          ...campaign,
+          diaryText: result.text,
+          driveFileId: result.id,
+          driveFileName: result.name,
+        };
+        setCampaign(updatedCamp);
+        writeLocalCampaignSnapshot(user.uid, { campaign: updatedCamp });
+        showToast(`Diario sincronizzato localmente da «${result.name}».`, 'success');
+        return;
+      }
+
       await updateCampaignDiary(campaign.id, result.text, {
         fileId: result.id,
         fileName: result.name,
@@ -539,13 +1409,31 @@ export default function App() {
     if (!campaign || !user) return;
     setIsUploadingGallery(true);
     try {
+      if (campaign.id === 'local_offline') {
+        const localImgs: GalleryImage[] = [];
+        for (const file of Array.from(files)) {
+          const dataUrl = await compressImageFile(file, 1024, 0.78, 420000);
+          localImgs.push({
+            id: `local_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            title: file.name,
+            dataUrl,
+            createdBy: user.uid,
+          });
+        }
+        setGallery((prev) => [...localImgs, ...prev]);
+        showToast('Immagini caricate nella sessione locale temporanea.', 'success');
+        return;
+      }
       for (const file of Array.from(files)) {
         const dataUrl = await compressImageFile(file, 1024, 0.78, 420000);
         await addGalleryImage(campaign.id, user.uid, file.name, dataUrl);
       }
       showToast('Immagini salvate nella galleria del party.', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Errore caricamento immagine.', 'error');
+      showToast(
+        err instanceof Error ? formatFirestoreErrorMessage(err) : 'Errore caricamento immagine.',
+        'error'
+      );
     } finally {
       setIsUploadingGallery(false);
     }
@@ -566,6 +1454,7 @@ export default function App() {
     { id: 'timeline', label: 'Timeline', count: entriesByCat.timeline.length, Icon: Clock },
     { id: 'party', label: 'Gruppo', count: entriesByCat.party.length, Icon: Wallet },
     { id: 'gallery', label: 'Galleria', count: gallery.length, Icon: Images },
+    { id: 'maps', label: 'Mappe', Icon: MapIcon },
   ];
 
   const activeNavLabel = navItems.find((n) => n.id === activeTab)?.label || 'Bardo AI';
@@ -582,6 +1471,7 @@ export default function App() {
     return (
       <LoginScreen
         onSignIn={handleGoogleSignIn}
+        onSignInRedirect={handleGoogleSignInRedirect}
         isSigningIn={isSigningIn}
         error={loginError}
         pendingInviteCode={pendingInviteCode}
@@ -765,22 +1655,51 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {playingAudioId && activeTab !== 'bardo' && (
+              <button
+                type="button"
+                onClick={() => stopBardoAudio(true)}
+                title="Metti in pausa la lettura del Bardo"
+                className="px-2.5 py-2 bg-[#5e0b15] hover:bg-[#73111d] border border-[#d4af37]/40 text-[#f3d67d] font-medium text-xs rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Pause className="w-3 h-3 fill-current shrink-0" />
+                <span className="hidden sm:inline">Pausa voce</span>
+              </button>
+            )}
+            {!playingAudioId && !loadingAudioId && audioResume && activeTab !== 'bardo' && (() => {
+              const resumeMsg = chatMessages.find((m) => m.id === audioResume.msgId);
+              if (!resumeMsg) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleSpeak(resumeMsg)}
+                  title="Riprendi la lettura del Bardo dal punto salvato"
+                  className="px-2.5 py-2 bg-[#2a2319] hover:bg-[#352c20] border border-[#d4af37]/50 text-[#f3d67d] font-medium text-xs rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Play className="w-3 h-3 fill-current shrink-0" />
+                  <span className="hidden sm:inline">Riprendi voce</span>
+                </button>
+              );
+            })()}
+            <PWAInstallButton />
             <button
               type="button"
               onClick={() => setCampaignModalOpen(true)}
               className="px-3 py-2 bg-[#1e1a16] hover:bg-[#26211c] border border-[#342e27] text-[#ede8e0] font-medium text-xs sm:text-sm rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Users className="w-4 h-4 text-[#d4af37] shrink-0" />
+              <span className="sm:hidden">Party</span>
               <span className="hidden sm:inline">Invita Party</span>
             </button>
             <button
               type="button"
               onClick={() => setImportOpen(true)}
-              className="px-4 py-2 bg-[#d4af37] hover:bg-[#e1be4d] text-[#12100e] font-semibold text-xs sm:text-sm rounded-lg transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+              className="px-3 sm:px-4 py-2 bg-[#d4af37] hover:bg-[#e1be4d] text-[#12100e] font-semibold text-xs sm:text-sm rounded-lg transition-colors flex items-center gap-1.5 sm:gap-2 cursor-pointer whitespace-nowrap shrink-0"
             >
               <FolderSync className="w-4 h-4 shrink-0" />
-              <span>Collega Drive / Diario</span>
+              <span className="sm:hidden">Drive / Diario</span>
+              <span className="hidden sm:inline">Collega Drive / Diario</span>
             </button>
           </div>
         </header>
@@ -807,8 +1726,131 @@ export default function App() {
             </div>
           )}
 
+          {offlineCacheBanner && (
+            <div className="px-4 py-3 rounded-lg border bg-[#261f12] border-[#d4af37]/45 text-[#f3d67d] flex items-center justify-between gap-4 text-xs sm:text-sm">
+              <span>{offlineCacheBanner}</span>
+              <button
+                type="button"
+                onClick={() => setOfflineCacheBanner(null)}
+                className="text-current opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {campaign &&
+            campaign.id !== 'local_offline' &&
+            campaign.name.trim().toLowerCase() === 'cronache di golarion' &&
+            !campaign.diaryText.trim() &&
+            entries.length === 0 &&
+            (() => {
+              const targetNamed = memberships.find(
+                (m) =>
+                  m.campaignId !== campaign.id &&
+                  m.campaignName.trim().toLowerCase() !== 'cronache di golarion'
+              );
+              if (!targetNamed) return null;
+              return (
+                <div className="px-4 py-3.5 rounded-xl border bg-[#241f18] border-[#d4af37]/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-semibold text-[#d4af37]">
+                      Sei dentro una bozza vuota «{campaign.name}»
+                    </p>
+                    <p className="text-xs text-[#cfc5b7]">
+                      La tua campagna principale «{targetNamed.campaignName}» è già salvata nel tuo
+                      account.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isCleaningDrafts}
+                      onClick={() => {
+                        setActiveCampaignId(targetNamed.campaignId);
+                        setChatMessages([]);
+                        setChatDraftInput('');
+                        clearBardoAudioCache();
+                        localStorage.setItem('pf2e_active_campaign', targetNamed.campaignId);
+                        showToast(`Aperta la campagna «${targetNamed.campaignName}».`, 'success');
+                      }}
+                      className="px-3.5 py-2 bg-[#d4af37] hover:bg-[#e1be4d] text-[#12100e] text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      Apri «{targetNamed.campaignName}»
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isCleaningDrafts}
+                      onClick={async () => {
+                        setIsCleaningDrafts(true);
+                        try {
+                          const removed = await deleteEmptyCronacheDrafts(
+                            user,
+                            memberships,
+                            targetNamed.campaignId
+                          );
+                          setActiveCampaignId(targetNamed.campaignId);
+                          setChatMessages([]);
+                          setChatDraftInput('');
+                          clearBardoAudioCache();
+                          localStorage.setItem('pf2e_active_campaign', targetNamed.campaignId);
+                          showToast(
+                            removed > 0
+                              ? `Aperta «${targetNamed.campaignName}» ed eliminate ${removed} bozze vuote «Cronache di Golarion».`
+                              : `Aperta «${targetNamed.campaignName}».`,
+                            'success'
+                          );
+                        } catch (err) {
+                          showToast(
+                            err instanceof Error
+                              ? formatFirestoreErrorMessage(err)
+                              : 'Impossibile pulire le bozze vuote.',
+                            'error'
+                          );
+                        } finally {
+                          setIsCleaningDrafts(false);
+                        }
+                      }}
+                      className="px-3 py-2 bg-[#191613] hover:bg-[#2a241e] border border-[#3a332b] text-[#ede8e0] text-xs font-medium rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isCleaningDrafts ? 'Pulizia...' : 'Passa ed elimina bozze vuote'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
           {!campaign ? (
-            membershipsLoaded && memberships.length === 0 ? (
+            campaignMissing ? (
+              <div className="bg-[#1b1815] border border-[#2f2923] rounded-xl p-10 text-center space-y-4">
+                <p className="font-display text-lg font-bold text-[#d4af37]">
+                  Campagna non trovata o non più disponibile
+                </p>
+                <p className="text-sm text-[#a59b8e] max-w-md mx-auto">
+                  La campagna selezionata potrebbe essere stata eliminata dal Game Master. Puoi
+                  selezionarne un&apos;altra, crearne una nuova o unirti tramite codice invito.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setCampaignModalOpen(true)}
+                    className="px-4 py-2.5 bg-[#d4af37] hover:bg-[#e1be4d] text-[#12100e] text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                  >
+                    Gestisci o cambia campagna
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCampaignMissing(false);
+                      setLoadRetryNonce((n) => n + 1);
+                    }}
+                    className="px-4 py-2.5 bg-[#231f1b] hover:bg-[#2d2722] border border-[#3a332b] text-[#ede8e0] text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                  >
+                    Riprova
+                  </button>
+                </div>
+              </div>
+            ) : membershipsLoaded && memberships.length === 0 && !campaignLoadError ? (
               <div className="bg-[#1b1815] border border-[#2f2923] rounded-xl p-10 text-center space-y-4">
                 <p className="font-display text-lg font-bold text-[#d4af37]">
                   Nessuna campagna attiva
@@ -826,8 +1868,53 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <div className="bg-[#1b1815] border border-[#2f2923] rounded-xl p-10 text-center text-sm text-[#a59b8e]">
-                Caricamento campagna in corso...
+              <div className="bg-[#1b1815] border border-[#2f2923] rounded-xl p-10 text-center space-y-4">
+                <p className="text-sm text-[#a59b8e]">
+                  {campaignLoadError
+                    ? 'Impossibile completare il caricamento della campagna.'
+                    : 'Caricamento campagna in corso...'}
+                </p>
+                {campaignLoadError && (
+                  <p className="text-xs text-[#f3b6ba] max-w-md mx-auto break-words">
+                    {campaignLoadError}
+                  </p>
+                )}
+                {(campaignLoadError || campaignLoadStalled) && (
+                  <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCampaignLoadError(null);
+                        setCampaignLoadStalled(false);
+                        setLoadRetryNonce((n) => n + 1);
+                      }}
+                      className="px-4 py-2 bg-[#d4af37] hover:bg-[#e1be4d] text-[#12100e] text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                    >
+                      Riprova connessione
+                    </button>
+                    <button
+                      type="button"
+                      onClick={enterOfflineFallbackMode}
+                      className="px-4 py-2 bg-[#2a2319] hover:bg-[#352c20] border border-[#d4af37]/50 text-[#f3d67d] text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                    >
+                      Usa in modalità locale
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCampaignModalOpen(true)}
+                      className="px-4 py-2 bg-[#231f1b] hover:bg-[#2d2722] border border-[#3a332b] text-[#ede8e0] text-xs sm:text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                    >
+                      Gestisci campagne
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.location.reload()}
+                      className="px-4 py-2 bg-[#191613] hover:bg-[#231f1b] border border-[#342e27] text-[#cfc5b7] text-xs sm:text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                    >
+                      Ricarica pagina
+                    </button>
+                  </div>
+                )}
               </div>
             )
           ) : (
@@ -838,6 +1925,8 @@ export default function App() {
                   entriesCount={entries.length}
                   imagesCount={gallery.length}
                   messages={chatMessages}
+                  draftInput={chatDraftInput}
+                  onDraftInputChange={setChatDraftInput}
                   onSendMessage={handleSendMessage}
                   onClearChat={() => setChatMessages([])}
                   onExtractWiki={() => handleExtractWiki()}
@@ -845,14 +1934,46 @@ export default function App() {
                   isExtracting={isExtracting}
                   extractProgress={extractProgress}
                   onOpenImport={() => setImportOpen(true)}
+                  onOpenCampaignModal={() => setCampaignModalOpen(true)}
                   onSyncDrive={handleSyncDrive}
                   isSyncingDrive={isSyncingDrive}
                   onOpenEditDiary={() => setEditDiaryOpen(true)}
                   onLoadDemo={async () => {
+                    if (campaign.id === 'local_offline') {
+                      const updatedCamp = { ...campaign, diaryText: DEMO_DIARY_TEXT };
+                      const existingNames = new Set(entries.map((e) => e.name.trim().toLowerCase()));
+                      const demoEntries: WikiEntry[] = DEMO_ENTRIES.filter(
+                        (d) => !existingNames.has(d.name.toLowerCase())
+                      ).map((d, idx) => ({
+                        id: `local_demo_${Date.now()}_${idx}`,
+                        ...d,
+                        order: d.order ?? null,
+                        createdBy: user.uid,
+                      }));
+                      const mergedEntries = [...entries, ...demoEntries];
+                      setCampaign(updatedCamp);
+                      setEntries(mergedEntries);
+                      writeLocalCampaignSnapshot(user.uid, {
+                        campaign: updatedCamp,
+                        entries: mergedEntries,
+                      });
+                      showToast('Campagna di esempio PF2E caricata in modalità locale.', 'success');
+                      return;
+                    }
                     await loadDemoIntoCampaign(campaign.id, user.uid, entries);
                     showToast('Campagna di esempio PF2E (Otari & Gauntlight) caricata.', 'success');
                   }}
-                  onSpeechError={(message) => showToast(message, 'error')}
+                  selectedVoice={selectedVoice}
+                  onChangeVoice={setSelectedVoice}
+                  loadingAudioId={loadingAudioId}
+                  playingAudioId={playingAudioId}
+                  activeAudioChunk={activeAudioChunk}
+                  audioResume={
+                    audioResume && audioResume.voice === selectedVoice ? audioResume : null
+                  }
+                  onToggleSpeak={(msg) => handleToggleSpeak(msg, false)}
+                  onRestartSpeak={(msg) => handleToggleSpeak(msg, true)}
+                  onStopAudio={() => stopBardoAudio(false)}
                 />
               )}
 
@@ -879,24 +2000,32 @@ export default function App() {
                 <WikiSectionView
                   category={activeTab}
                   entries={entriesByCat[activeTab]}
+                  totalCampaignDuplicates={duplicateSummary.redundantCount}
+                  isDeduplicating={isDeduplicating}
                   onCreate={() =>
                     setEntryModalState({ open: true, category: activeTab, entry: null })
                   }
                   onEdit={(entry) =>
                     setEntryModalState({ open: true, category: entry.category, entry })
                   }
+                  onDeduplicateCategory={() => handleDeduplicateEntries(activeTab)}
+                  onDeduplicateAll={() => handleDeduplicateEntries()}
                 />
               )}
 
               {activeTab === 'timeline' && (
                 <TimelineView
                   entries={entriesByCat.timeline}
+                  totalCampaignDuplicates={duplicateSummary.redundantCount}
+                  isDeduplicating={isDeduplicating}
                   onCreate={() =>
                     setEntryModalState({ open: true, category: 'timeline', entry: null })
                   }
                   onEdit={(entry) =>
                     setEntryModalState({ open: true, category: 'timeline', entry })
                   }
+                  onDeduplicateCategory={() => handleDeduplicateEntries('timeline')}
+                  onDeduplicateAll={() => handleDeduplicateEntries()}
                 />
               )}
 
@@ -904,10 +2033,21 @@ export default function App() {
                 <GalleryView
                   images={gallery}
                   onUploadFiles={handleUploadGalleryFiles}
-                  onDeleteImage={(id) => deleteGalleryImage(campaign.id, id)}
+                  onDeleteImage={async (id) => {
+                    if (campaign.id === 'local_offline') {
+                      setGallery((prev) => prev.filter((img) => img.id !== id));
+                      showToast('Immagine rimossa dalla sessione locale.', 'info');
+                      return;
+                    }
+                    await deleteGalleryImage(campaign.id, id);
+                    setGallery((prev) => prev.filter((img) => img.id !== id));
+                    showToast('Immagine rimossa.', 'info');
+                  }}
                   isUploading={isUploadingGallery}
                 />
               )}
+
+              {activeTab === 'maps' && <MapsView />}
             </>
           )}
         </main>
@@ -924,6 +2064,13 @@ export default function App() {
             onReauthorizeDrive={handleReauthorizeDrive}
             onSaveImportedDiary={handleSaveImportedDiary}
             onDisconnectDrive={async () => {
+              if (campaign.id === 'local_offline') {
+                const updated = { ...campaign, driveFileId: null, driveFileName: null };
+                setCampaign(updated);
+                writeLocalCampaignSnapshot(user.uid, { campaign: updated });
+                showToast('Documento Google Drive scollegato localmente.', 'info');
+                return;
+              }
               await disconnectCampaignDrive(campaign.id);
               showToast('Documento Google Drive scollegato.', 'info');
             }}
@@ -934,6 +2081,13 @@ export default function App() {
             initialText={campaign.diaryText}
             onClose={() => setEditDiaryOpen(false)}
             onSave={async (newText) => {
+              if (campaign.id === 'local_offline') {
+                const updated = { ...campaign, diaryText: newText };
+                setCampaign(updated);
+                writeLocalCampaignSnapshot(user.uid, { campaign: updated });
+                showToast('Diario aggiornato in modalità locale.', 'success');
+                return;
+              }
               await updateCampaignDiary(campaign.id, newText);
               showToast('Testo del diario aggiornato.', 'success');
             }}
@@ -946,11 +2100,42 @@ export default function App() {
             defaultOrder={entriesByCat.timeline.length + 1}
             onClose={() => setEntryModalState((prev) => ({ ...prev, open: false }))}
             onSave={async (payload, entryId) => {
+              if (campaign.id === 'local_offline') {
+                setEntries((prev) => {
+                  const updated = entryId
+                    ? prev.map((e) => (e.id === entryId ? { ...e, ...payload } : e))
+                    : [
+                        ...prev,
+                        {
+                          id: `local_${Date.now()}`,
+                          ...payload,
+                          createdBy: user.uid,
+                        },
+                      ];
+                  writeLocalCampaignSnapshot(user.uid, { entries: updated });
+                  return updated;
+                });
+                showToast('Scheda salvata in modalità locale.', 'success');
+                return;
+              }
               await saveWikiEntry(campaign.id, user.uid, payload, entryId);
               showToast('Scheda salvata.', 'success');
             }}
             onDelete={async (entryId) => {
+              if (campaign.id === 'local_offline') {
+                setEntries((prev) => {
+                  const updated = prev.filter((e) => e.id !== entryId);
+                  writeLocalCampaignSnapshot(user.uid, { entries: updated });
+                  return updated;
+                });
+                showToast(
+                  CATEGORY_CONFIG[entryModalState.category].singular + ' eliminata localmente.',
+                  'info'
+                );
+                return;
+              }
               await deleteWikiEntry(campaign.id, entryId);
+              setEntries((prev) => prev.filter((e) => e.id !== entryId));
               showToast(CATEGORY_CONFIG[entryModalState.category].singular + ' eliminata.', 'info');
             }}
           />
@@ -962,15 +2147,22 @@ export default function App() {
         onClose={() => setCampaignModalOpen(false)}
         memberships={memberships}
         activeCampaign={campaign}
+        duplicateCount={duplicateSummary.redundantCount}
+        isDeduplicating={isDeduplicating}
+        onDeduplicateAll={() => handleDeduplicateEntries()}
         onSelectCampaign={(id) => {
           setActiveCampaignId(id);
           setChatMessages([]);
+          setChatDraftInput('');
+          clearBardoAudioCache();
           localStorage.setItem('pf2e_active_campaign', id);
         }}
         onCreateCampaign={async (name, system) => {
           const newId = await createCampaign(user, name, system);
           setActiveCampaignId(newId);
           setChatMessages([]);
+          setChatDraftInput('');
+          clearBardoAudioCache();
           localStorage.setItem('pf2e_active_campaign', newId);
           showToast(`Campagna «${name}» creata.`, 'success');
         }}
@@ -978,19 +2170,25 @@ export default function App() {
           const joinedId = await joinCampaignByInviteCode(user, code);
           setActiveCampaignId(joinedId);
           setChatMessages([]);
+          setChatDraftInput('');
+          clearBardoAudioCache();
           localStorage.setItem('pf2e_active_campaign', joinedId);
           showToast('Sei entrato nella campagna condivisa.', 'success');
         }}
         onDeleteCampaign={async (campaignId, campaignName) => {
-          autoCreatedRef.current = true;
+          repairCheckedRef.current = true;
           await deleteCampaign(user, campaignId);
           if (activeCampaignId === campaignId) {
-            const next = memberships.find((m) => m.campaignId !== campaignId)?.campaignId || null;
+            const next = pickPreferredCampaignId(
+              memberships.filter((m) => m.campaignId !== campaignId)
+            );
             setActiveCampaignId(next);
             setCampaign(null);
             setEntries([]);
             setGallery([]);
             setChatMessages([]);
+            setChatDraftInput('');
+            clearBardoAudioCache();
             if (next) {
               localStorage.setItem('pf2e_active_campaign', next);
             } else {
@@ -1000,15 +2198,19 @@ export default function App() {
           showToast(`Campagna «${campaignName}» eliminata.`, 'info');
         }}
         onLeaveCampaign={async (campaignId, campaignName) => {
-          autoCreatedRef.current = true;
+          repairCheckedRef.current = true;
           await leaveCampaign(user, campaignId);
           if (activeCampaignId === campaignId) {
-            const next = memberships.find((m) => m.campaignId !== campaignId)?.campaignId || null;
+            const next = pickPreferredCampaignId(
+              memberships.filter((m) => m.campaignId !== campaignId)
+            );
             setActiveCampaignId(next);
             setCampaign(null);
             setEntries([]);
             setGallery([]);
             setChatMessages([]);
+            setChatDraftInput('');
+            clearBardoAudioCache();
             if (next) {
               localStorage.setItem('pf2e_active_campaign', next);
             } else {
@@ -1016,6 +2218,125 @@ export default function App() {
             }
           }
           showToast(`Hai abbandonato la campagna «${campaignName}».`, 'info');
+        }}
+        onExportBackup={async () => {
+          if (!campaign) return;
+          const galleryItems =
+            campaign.id === 'local_offline' || galleryActivatedCampaignId === campaign.id
+              ? gallery
+              : await fetchGalleryOnce(campaign.id);
+
+          const backup: CampaignBackupFile = {
+            format: 'cronache-golarion-backup-v1',
+            exportedAt: new Date().toISOString(),
+            campaign: {
+              name: campaign.name,
+              system: campaign.system,
+              diaryText: campaign.diaryText,
+              driveFileId: campaign.driveFileId ?? null,
+              driveFileName: campaign.driveFileName ?? null,
+            },
+            entries: entries.map((e) => ({
+              category: e.category,
+              name: e.name,
+              role: e.role,
+              status: e.status,
+              desc: e.desc,
+              order: e.order ?? null,
+              image: e.image ?? null,
+            })),
+            gallery: galleryItems.map((img) => ({
+              title: img.title,
+              dataUrl: img.dataUrl,
+            })),
+          };
+
+          const slug =
+            campaign.name
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/(^-|-$)/g, '') || 'campagna';
+          const dateTag = new Date().toISOString().slice(0, 10);
+          const blob = new Blob([JSON.stringify(backup, null, 2)], {
+            type: 'application/json',
+          });
+          const url = URL.createObjectURL(blob);
+          const anchor = document.createElement('a');
+          anchor.href = url;
+          anchor.download = `${slug}-backup-${dateTag}.json`;
+          document.body.appendChild(anchor);
+          anchor.click();
+          document.body.removeChild(anchor);
+          URL.revokeObjectURL(url);
+          showToast(
+            `Backup di «${campaign.name}» esportato (${backup.entries.length} schede, ${backup.gallery.length} immagini).`,
+            'success'
+          );
+        }}
+        onImportBackup={async (backup, mode) => {
+          if (campaign?.id === 'local_offline' && mode === 'merge') {
+            const updatedCamp: Campaign = {
+              ...campaign,
+              name: backup.campaign.name || campaign.name,
+              system: backup.campaign.system || campaign.system,
+              diaryText: backup.campaign.diaryText || campaign.diaryText,
+            };
+            const newEntries: WikiEntry[] = backup.entries
+              .filter(
+                (candidate) =>
+                  !entries.some(
+                    (existing) =>
+                      existing.category === candidate.category &&
+                      areEntryNamesDuplicate(existing.name, candidate.name)
+                  )
+              )
+              .map((e, idx) => ({
+                id: `local_imp_${Date.now()}_${idx}`,
+                ...e,
+                createdBy: user.uid,
+              }));
+            const mergedEntries = [...entries, ...newEntries];
+            setCampaign(updatedCamp);
+            setEntries(mergedEntries);
+            writeLocalCampaignSnapshot(user.uid, {
+              campaign: updatedCamp,
+              entries: mergedEntries,
+            });
+            showToast(
+              `Backup importato localmente (+${newEntries.length} schede Wiki).`,
+              'success'
+            );
+            return;
+          }
+
+          if (mode === 'merge' && campaign && campaign.id !== 'local_offline') {
+            const existingGallery =
+              galleryActivatedCampaignId === campaign.id
+                ? gallery
+                : await fetchGalleryOnce(campaign.id);
+            const res = await restoreCampaignBackup(user, backup, {
+              mode: 'merge',
+              campaignId: campaign.id,
+              existingEntries: entries,
+              existingGallery,
+            });
+            showToast(
+              `Campagna «${campaign.name}» aggiornata dal backup (+${res.addedEntries} schede, +${res.addedImages} immagini).`,
+              'success'
+            );
+            return;
+          }
+
+          const res = await restoreCampaignBackup(user, backup, { mode: 'create' });
+          setActiveCampaignId(res.campaignId);
+          setChatMessages([]);
+          setChatDraftInput('');
+          clearBardoAudioCache();
+          localStorage.setItem('pf2e_active_campaign', res.campaignId);
+          showToast(
+            `Campagna «${backup.campaign.name}» importata (${res.addedEntries} schede, ${res.addedImages} immagini).`,
+            'success'
+          );
         }}
       />
     </div>
